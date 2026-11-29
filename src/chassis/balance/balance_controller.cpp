@@ -69,8 +69,12 @@ void BalanceController::Reset() {
     // target_leg_length_ 和三项姿态参考由交接入口管理，此处有意保留。
     body_motion_estimator_.Reset();
     last_motion_imu_sequence_ = 0;
+    ResetControlHistory(0.0);
+}
+
+void BalanceController::ResetControlHistory(double position_reference) {
     target_body_speed_ = 0.0;
-    target_body_position_ = 0.0;
+    target_body_position_ = position_reference;
 
     target_yaw_rate_ = 0.0;
     target_yaw_angle_ = 0.0;
@@ -95,12 +99,18 @@ void BalanceController::ResetForEnable() {
     Reset();
 }
 
-void BalanceController::SynchronizeReferences(const ChassisCycleInput &input) {
+double BalanceController::PositionReferenceError() const {
+    return target_body_position_ - body_motion_estimator_.state().position;
+}
+
+void BalanceController::SynchronizeReferences(const ChassisCycleInput &input,
+                                              double position_error) {
     target_leg_length_ = 0.5 * (input.leg.left.length + input.leg.right.length);
     balance_theta_reference_ = input.common_theta;
     balance_pitch_reference_ = input.pitch;
     balance_roll_reference_ = input.roll;
-    Reset();
+    // 动作交接只同步控制参考；运动状态、协方差及 IMU 去重历史连续。
+    ResetControlHistory(body_motion_estimator_.state().position + position_error);
 }
 
 void BalanceController::Update(
@@ -109,22 +119,7 @@ void BalanceController::Update(
     UpdateAttitudeReferences(input, external_support, output);
     const BodyMotionState &motion = EstimateBodyMotion(input, output);
     const MotionTracking tracking = UpdateMotionReferences(input, motion);
-    output.motion = {
-        .estimation = body_motion_estimator_.diagnostics(),
-        .acceleration_mps2 = motion.acceleration,
-        .acceleration_bias_mps2 = motion.acceleration_bias,
-        .valid = body_motion_estimator_.diagnostics().valid,
-        .raw_speed = output.raw_body_speed,
-        .estimated_speed = motion.speed,
-        .target_speed = target_body_speed_,
-        .estimated_position = motion.position,
-        .target_position = target_body_position_,
-        .unclamped_position_error = motion.position - target_body_position_,
-        .position_error = tracking.position_error,
-        .speed_error = tracking.speed_error,
-        .pitch_reference = balance_pitch_reference_,
-        .theta_reference = balance_theta_reference_,
-        .roll_reference = balance_roll_reference_};
+    RecordMotionDiagnostics(motion, output);
     {
         ChassisControlOutput candidate = output;
         candidate.motion = output.motion;
@@ -137,6 +132,34 @@ void BalanceController::Update(
         output = candidate;
         return;
     }
+}
+
+void BalanceController::UpdateMotionEstimation(
+    const ChassisCycleInput &input, ChassisControlOutput &output,
+    bool allow_wheel_observation) {
+    const auto &motion = EstimateBodyMotion(input, output, allow_wheel_observation);
+    RecordMotionDiagnostics(motion, output);
+}
+
+void BalanceController::RecordMotionDiagnostics(
+    const BodyMotionState &motion, ChassisControlOutput &output) const {
+    output.motion = {
+        .estimation = body_motion_estimator_.diagnostics(),
+        .acceleration_mps2 = motion.acceleration,
+        .acceleration_bias_mps2 = motion.acceleration_bias,
+        .valid = body_motion_estimator_.diagnostics().valid,
+        .raw_speed = output.raw_body_speed,
+        .estimated_speed = motion.speed,
+        .target_speed = target_body_speed_,
+        .estimated_position = motion.position,
+        .target_position = target_body_position_,
+        .unclamped_position_error = motion.position - target_body_position_,
+        .position_error = std::clamp(motion.position - target_body_position_,
+                                     -kPositionErrorLimit, kPositionErrorLimit),
+        .speed_error = motion.speed - target_body_speed_,
+        .pitch_reference = balance_pitch_reference_,
+        .theta_reference = balance_theta_reference_,
+        .roll_reference = balance_roll_reference_};
 }
 
 void BalanceController::UpdateAttitudeReferences(
@@ -174,7 +197,8 @@ void BalanceController::UpdateAttitudeReferences(
 }
 
 const BodyMotionState &BalanceController::EstimateBodyMotion(
-    const ChassisCycleInput &input, ChassisControlOutput &output) {
+    const ChassisCycleInput &input, ChassisControlOutput &output,
+    bool allow_wheel_observation) {
     // 结合轮速和腿部运动补偿估计机体前向速度。
     const SidePair<double> sin_theta = {
         .left = std::sin(input.theta.left),
@@ -231,7 +255,8 @@ const BodyMotionState &BalanceController::EstimateBodyMotion(
     // IMU yaw positive CCW: v_left=v_center-d*yaw_rate.
     observation.center_speed_mps = {body_speed.left + yaw_speed,
                                     body_speed.right - yaw_speed};
-    observation.wheel_valid = {input.feedback_valid, input.feedback_valid};
+    const bool wheel_valid = input.feedback_valid && allow_wheel_observation;
+    observation.wheel_valid = {wheel_valid, wheel_valid};
     observation.support_valid = input.support_force_valid;
     const double weight = config_.robot_mass * kGravity;
     observation.support_fraction = {

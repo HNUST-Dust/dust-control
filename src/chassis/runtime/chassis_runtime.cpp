@@ -116,7 +116,10 @@ void ChassisRuntime::Run() {
             break;
         }
         const auto input = ReadInputs();
-        disabled_observed |= input.remote_disable_pose;
+        // A recovery can fit entirely between two 1 kHz ticks; generation
+        // changes still revoke the old operator permission.
+        if (communication_changed_ || !communication_ready_) disabled_observed = false;
+        if (communication_ready_) disabled_observed |= input.remote_disable_pose;
         const auto tick_start = dust_control::realtime::MonotonicTimeNs();
         const auto output = controller_.Tick(
             input, tick_start / 1000,
@@ -161,9 +164,16 @@ bool ChassisRuntime::WaitForNextCycle(uint64_t& release,
     return true;
 }
 
-ControllerInputs ChassisRuntime::ReadInputs() const {
+ControllerInputs ChassisRuntime::ReadInputs() {
     ControllerInputs input{};
-    for (const auto& adapter : devices_.motor_adapters) {
+    communication_ready_ = true;
+    communication_changed_ = false;
+    for (size_t index = 0; index < devices_.motor_adapters.size(); ++index) {
+        const auto& adapter = devices_.motor_adapters[index];
+        const auto generation = adapter.transmitter->generation();
+        communication_changed_ |= command_generations_[index] != generation;
+        command_generations_[index] = generation;
+        communication_ready_ &= adapter.transmitter->communication_ready();
         if (adapter.started && !adapter.started->load()) {
             continue;
         }
@@ -184,7 +194,15 @@ ControllerInputs ChassisRuntime::ReadInputs() const {
         input.remote_disable_pose = remote.disable_pose;
         input.imu = devices_.imu->Read();
     }
-    return input;
+    // Recheck after sensor copies: a reconnect must not turn cached feedback
+    // into apparently fresh control input. The generation also travels with
+    // SubmitCan, closing the remaining race after this check.
+    for (size_t i = 0; i < devices_.motor_adapters.size(); ++i) {
+        const auto* tx = devices_.motor_adapters[i].transmitter;
+        communication_ready_ &= tx->communication_ready() &&
+                                tx->generation() == command_generations_[i];
+    }
+    return communication_ready_ ? input : ControllerInputs{};
 }
 
 void ChassisRuntime::SubmitMotorTargets(const ChassisControlOutput& output,
@@ -208,7 +226,8 @@ void ChassisRuntime::SubmitMotorTargets(const ChassisControlOutput& output,
         }
         const auto& batch = batches[i];
         if (!adapter.transmitter->SubmitCan({batch.frames.data(), batch.count},
-                                            command_sequence, tick_start)) {
+                                            command_sequence, tick_start,
+                                            command_generations_[i])) {
             throw std::runtime_error(
                 "Adapter " + adapter.name +
                 " CAN submission rejected: " + adapter.transmitter->error());

@@ -211,8 +211,10 @@ void FlightFailure(bool trace) {
     sequence.SetPose(0.20);
     bool airborne = false;
     for (unsigned i = 0; i < 500; ++i) {
-        sequence.Tick();
+        const auto output = sequence.Tick();
         if (sequence.state() == State::kFlight) {
+            assert(output.motion.valid);
+            assert(!output.motion.estimation.wheel_speed_used);
             airborne = true;
             break;
         }
@@ -221,6 +223,8 @@ void FlightFailure(bool trace) {
     bool failed = false;
     for (unsigned i = 0; i < 3000; ++i) {
         const auto output = sequence.Tick();
+        assert(output.motion.valid);
+        assert(!output.motion.estimation.wheel_speed_used);
         if (!output.joint_control_active) {
             assert(sequence.state() == State::kFlight);
             failed = true;

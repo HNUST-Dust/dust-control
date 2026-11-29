@@ -85,6 +85,23 @@ std::string DustControlNode::runtime_error() const {
 }
 
 void DustControlNode::CheckModuleStatus() {
+    const auto bus = dust_control_->ethercat_statistics();
+    if (bus.pdo_loss_events != last_bus_statistics_.pdo_loss_events) {
+        RCLCPP_WARN(get_logger(),
+            "EtherCAT PDO lost: event=%llu incomplete_mask=%u nonoperational_mask=%u; reconnecting, output permission revoked",
+            static_cast<unsigned long long>(bus.pdo_loss_events),
+            bus.last_incomplete_mask, bus.last_nonoperational_mask);
+    }
+    if (bus.reconnect_attempts != last_bus_statistics_.reconnect_attempts) {
+        RCLCPP_WARN(get_logger(), "EtherCAT reconnect attempt total=%llu",
+                    static_cast<unsigned long long>(bus.reconnect_attempts));
+    }
+    if (bus.reconnect_successes != last_bus_statistics_.reconnect_successes) {
+        RCLCPP_INFO(get_logger(),
+            "EtherCAT communication recovered in %.1f ms; fresh feedback and remote disable/enable required",
+            bus.last_recovery_duration_ns / 1e6);
+    }
+    last_bus_statistics_ = bus;
     if (dust_control_->finished()) {
         if (!dust_control_->error().empty()) {
             RCLCPP_ERROR(get_logger(), "%s", dust_control_->error().c_str());
@@ -172,6 +189,21 @@ void DustControlNode::PublishStatusReport(
     append_value("missed_releases", std::to_string(sample.missed_releases));
     append_value("control_duration_ns",
                  std::to_string(sample.control_duration_ns));
+    if (!sample.simulated) {
+        const auto bus = dust_control_->ethercat_statistics();
+        append_value("ethercat_connection_state", std::to_string(unsigned(bus.connection)));
+        append_value("ethercat_pdo_loss_events", std::to_string(bus.pdo_loss_events));
+        append_value("ethercat_reconnect_attempts", std::to_string(bus.reconnect_attempts));
+        append_value("ethercat_reconnect_successes", std::to_string(bus.reconnect_successes));
+        append_value("ethercat_last_loss_ns", std::to_string(bus.last_loss_ns));
+        append_value("ethercat_last_recovery_duration_ns", std::to_string(bus.last_recovery_duration_ns));
+        append_value("ethercat_last_incomplete_mask", std::to_string(bus.last_incomplete_mask));
+        append_value("ethercat_last_nonoperational_mask", std::to_string(bus.last_nonoperational_mask));
+        if (bus.connection == ethercat::ConnectionState::kReconnecting) {
+            diagnostic.level = diagnostic_msgs::msg::DiagnosticStatus::WARN;
+            diagnostic.message = "EtherCAT reconnecting; operator re-enable required";
+        }
+    }
     status.status.push_back(std::move(diagnostic));
     status_publisher_->publish(status);
 }

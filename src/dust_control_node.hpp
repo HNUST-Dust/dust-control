@@ -53,6 +53,7 @@ class DustControlNode : public rclcpp::Node {
     rclcpp::TimerBase::SharedPtr lifecycle_timer_;
     rclcpp::TimerBase::SharedPtr auxiliary_timer_;
     uint64_t last_status_ns_ = 0;
+    ethercat::MasterStatistics last_bus_statistics_{};
     // 默认互斥回调组独占发布和以下统计，不由控制线程修改。
     uint32_t last_imu_sequence_ = 0;
 };

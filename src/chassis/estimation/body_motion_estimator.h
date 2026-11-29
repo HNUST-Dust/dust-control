@@ -69,6 +69,7 @@ class BodyMotionEstimator {
    public:
     explicit BodyMotionEstimator(BodyMotionParameters parameters = {});
     void Reset();
+    const BodyMotionState& state() const { return state_; }
     const BodyMotionState& Update(const BodyMotionObservation& observation);
     const BodyMotionDiagnostics& diagnostics() const {
         return diagnostics_;

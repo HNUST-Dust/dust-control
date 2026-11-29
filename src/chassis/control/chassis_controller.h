@@ -35,6 +35,7 @@ class ChassisController {
     uint32_t loop_ticks_ = 0;
     RecoveryController recovery_controller_;
     ClimbStairsController climb_stairs_controller_;
+    double climb_position_error_ = 0.0;
     BalanceController balance_controller_;
     ChassisInputReader input_reader_;
     SupportForceEstimator support_force_estimator_;

@@ -69,6 +69,7 @@ void ChassisController::UpdateControlState(const ChassisCycleInput& input) {
 
     // 状态进入动作集中在此处；状态机只负责转换策略，
     // 不直接操作控制器或硬件。
+    constexpr double kClimbPositionErrorLimitM = 0.5;
     switch (transition.to) {
         case ChassisControlState::kDisabled:
         case ChassisControlState::kSafetyStop:
@@ -94,7 +95,10 @@ void ChassisController::UpdateControlState(const ChassisCycleInput& input) {
                 transition.from == ChassisControlState::kClimbStairs ||
                 transition.from == ChassisControlState::kFlight ||
                 transition.from == ChassisControlState::kJump) {
-                balance_controller_.SynchronizeReferences(input);
+                balance_controller_.SynchronizeReferences(
+                    input, transition.from == ChassisControlState::kClimbStairs
+                               ? climb_position_error_
+                               : 0.0);
                 recovery_controller_.Reset();
                 climb_stairs_controller_.Reset();
                 flight_controller_.Reset();
@@ -109,6 +113,9 @@ void ChassisController::UpdateControlState(const ChassisCycleInput& input) {
             jump_controller_.Reset();
             break;
         case ChassisControlState::kClimbStairs:
+            climb_position_error_ = std::clamp(
+                balance_controller_.PositionReferenceError(),
+                -kClimbPositionErrorLimitM, kClimbPositionErrorLimitM);
             climb_stairs_controller_.Reset();
             break;
     }
@@ -142,6 +149,7 @@ void ChassisController::ComputeControlOutput(const ChassisCycleInput& input,
         case ChassisControlState::kFlight: {
             const auto flight = flight_controller_.Update(input);
             output = flight.control;
+            balance_controller_.UpdateMotionEstimation(input, output, false);
             output.joint_control_active = !flight.failed && !flight.finished;
             if (flight.failed) {
                 state_machine_.MarkFlightFailed();
@@ -151,6 +159,8 @@ void ChassisController::ComputeControlOutput(const ChassisCycleInput& input,
             return;
         }
         case ChassisControlState::kJump: {
+            // Update 返回的是处理后的阶段，观测策略使用本周期开始时的阶段。
+            const auto jump_phase = jump_controller_.phase();
             const auto jump = jump_controller_.Update(input);
             output = jump.control;
             if (jump.precompress_leg_length) {
@@ -160,6 +170,9 @@ void ChassisController::ComputeControlOutput(const ChassisCycleInput& input,
                 precompress_input.remote.leg_length_delta = 0.0;
                 balance_controller_.Update(precompress_input, output, nullptr,
                                            false);
+            } else {
+                balance_controller_.UpdateMotionEstimation(
+                    input, output, jump_phase == JumpPhase::kThrust);
             }
             output.joint_control_active = !jump.failed && !jump.finished;
             if (jump.failed) {
@@ -172,6 +185,7 @@ void ChassisController::ComputeControlOutput(const ChassisCycleInput& input,
         case ChassisControlState::kClimbStairs: {
             const auto climb = climb_stairs_controller_.Update(input);
             output = climb.control;
+            balance_controller_.UpdateMotionEstimation(input, output, false);
             if (climb.failed) {
                 state_machine_.MarkClimbFailed();
             } else if (climb.finished) {

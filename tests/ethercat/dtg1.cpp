@@ -80,4 +80,43 @@ int main() {
     std::copy(status.begin(), status.end(), input.begin());
     assert(partial.Receive(input, now, nonce));
     assert(!partial.transmitter().SubmitCan({frames.data(), 5}, 1, now));
+    host::EthercatSession recovered(layout);
+    assert(recovered.transmitter().ConfigureCan(groups, 20000000));
+    token = {};
+    ds::Put32(token.data(), nonce);
+    token[4] = 2;
+    status = dw::Encode(dw::Type::Status, 1, token);
+    std::copy(status.begin(), status.end(), input.begin());
+    assert(recovered.Receive(input, now, nonce));
+    recovered.Activate(now);
+    assert(recovered.transmitter().SubmitCan(frames, 1, now));
+    assert(recovered.Encode(output, now, nonce, ec::wire::kArm));
+    assert(dw::DecodeMotorBatch(output.data(), output.size(), sequence));
+    recovered.PrepareReconnect(now);
+    assert(recovered.healthy() && !recovered.active() && !recovered.discovered());
+    assert(!recovered.transmitter().communication_ready());
+    assert(recovered.hi91_imu().Read().sequence == 0);
+    assert(recovered.wfly_sbus_decoder().Read().remote.sequence == 0);
+    // A retained old-token Status must not complete the new handshake.
+    assert(recovered.Receive(input, now, nonce + 1));
+    assert(!recovered.active() && !recovered.discovered());
+    token = {};
+    ds::Put32(token.data(), nonce + 1);
+    ready = dw::Encode(dw::Type::Ready, 1, token);
+    std::copy(ready.begin(), ready.end(), input.begin());
+    assert(recovered.Receive(input, now, nonce + 1));
+    assert(recovered.discovered());
+    assert(recovered.Encode(output, now, nonce + 1, ec::wire::kArm));
+    assert(output[0] == uint8_t(dw::Type::Arm));
+    token[4] = 2;
+    status = dw::Encode(dw::Type::Status, 2, token);
+    std::copy(status.begin(), status.end(), input.begin());
+    assert(recovered.Receive(input, now, nonce + 1));
+    recovered.Activate(now);
+    assert(recovered.Encode(output, now, nonce + 1, ec::wire::kArm));
+    assert(output[0] == uint8_t(dw::Type::Arm)); // No held motor batch.
+    assert(recovered.transmitter().SubmitCan(frames, 2, now, 1));
+    assert(recovered.Encode(output, now, nonce + 1, ec::wire::kArm));
+    assert(dw::DecodeMotorBatch(output.data(), output.size(), sequence));
+
 }

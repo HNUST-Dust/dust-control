@@ -34,10 +34,15 @@ class EthercatTransmitter {
     bool ConfigureCan(std::span<const CanCommandGroup> groups,
                       uint64_t timeout_ns);
     bool SubmitCan(std::span<const devices::CanFrame> frames, uint64_t sequence,
-                   uint64_t generated_ns);
+                   uint64_t generated_ns, uint64_t generation = 0);
     bool healthy() const {
         return active_.load() && !stopped_.load();
     }
+    // Lifecycle health stays true during reconnection so producers keep running.
+    // Communication permission and its generation are separate from that health.
+    bool communication_ready() const { return communication_ready_.load(); }
+    uint64_t generation() const { return generation_.load(); }
+    void Suspend(uint64_t now_ns);
     std::string error() const;
     void Activate(uint64_t now_ns);
     void SealRegistration();
@@ -58,6 +63,8 @@ class EthercatTransmitter {
     uint64_t started_ns_ = 0;
     bool registered_ = false, started_ = false, registration_closed_ = false;
     std::atomic<bool> active_{false}, stopped_{false};
+    std::atomic<bool> communication_ready_{false};
+    std::atomic<uint64_t> generation_{0};
     std::string error_;
 };
 }  // namespace dust_control::host

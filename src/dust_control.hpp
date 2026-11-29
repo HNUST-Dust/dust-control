@@ -33,6 +33,9 @@ class DustControl {
     const DustControlConfig& configuration() const {
         return config_;
     }
+    ethercat::MasterStatistics ethercat_statistics() const {
+        return master_ ? master_->statistics() : ethercat::MasterStatistics{};
+    }
     // 只读检查已装配的会话；绑定空模块的会话可能尚未启动。
     const dust_control::host::EthercatSession& adapter(
         const std::string& name) const;

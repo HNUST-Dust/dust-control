@@ -45,6 +45,7 @@ class EthercatSession {
     bool active() const {
         return active_;
     }
+    void PrepareReconnect(uint64_t now_ns);
     bool Receive(std::span<const uint8_t> image, uint64_t now_ns,
                  uint64_t session_id);
     bool Encode(std::span<uint8_t> image, uint64_t now_ns, uint64_t session_id,

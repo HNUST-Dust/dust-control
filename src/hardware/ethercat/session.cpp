@@ -40,6 +40,15 @@ EthercatSession::EthercatSession(const ethercat::AdapterPdoLayout& layout,
         }
     }
 }
+void EthercatSession::PrepareReconnect(uint64_t now_ns) {
+    transmitter_.Suspend(now_ns);
+    discovered_ = active_ = false;
+    state_ = {};
+    motors_.Reset();
+    remote_.Reset();
+    imu_.Reset();
+    onboard_imu_.Reset();
+}
 bool EthercatSession::FailInput(const char* reason) {
     transmitter_.Fail(reason);
     return false;
@@ -180,7 +189,7 @@ bool EthercatSession::Encode(std::span<uint8_t> image, uint64_t now,
     if (flags != w::kStop && flags != w::kDiscover && flags != w::kArm) {
         return FailInput("DTG1 invalid control flags");
     }
-    if (flags == w::kArm && active_) {
+    if (flags == w::kArm && active_ && transmitter_.communication_ready()) {
         EthercatTransmitter::Batch batch;
         if (!transmitter_.ReadBatch(now, batch)) {
             return FailInput("DTG1 motor command expired");

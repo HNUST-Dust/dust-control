@@ -22,9 +22,17 @@ class BalanceController {
     void Reset();
     // 使能边沿：恢复配置腿长、平衡腿角及零 pitch/roll，再清空历史。
     void ResetForEnable();
-    // 动作交接：从当前双腿平均长度、common_theta、pitch/roll 接续，再清空历史。
+    // 动作交接：接续腿长和姿态；控制历史重新初始化，位置目标接到当前估计。
+    // 保留 KF 状态、协方差、接触及 IMU 去重历史。
     // yaw 参考不在这里采样，而是在下一次 Update 中初始化。
-    void SynchronizeReferences(const ChassisCycleInput &input);
+    void SynchronizeReferences(const ChassisCycleInput &input,
+                               double position_error = 0.0);
+    double PositionReferenceError() const;
+    // 动作期间只推进估计和填充运动诊断，不计算力矩或更新控制参考。
+    // 腾空等轮速无物理约束的阶段必须关闭轮速观测。
+    void UpdateMotionEstimation(const ChassisCycleInput &input,
+                                ChassisControlOutput &output,
+                                bool allow_wheel_observation);
     void Update(const ChassisCycleInput &input, ChassisControlOutput &output,
                 const ExternalSupportForceCommand *external_support = nullptr,
                 bool allow_lqr = true);
@@ -63,13 +71,18 @@ class BalanceController {
         double target_leg_length_rate;
     };
 
+    void ResetControlHistory(double position_reference);
+    void RecordMotionDiagnostics(const BodyMotionState &motion,
+                                  ChassisControlOutput &output) const;
+
     // 参考更新维护渐变姿态；运动估计维护滤波和位移。
     void UpdateAttitudeReferences(
         const ChassisCycleInput &input,
         const ExternalSupportForceCommand *external_support,
         ChassisControlOutput &output);
     const BodyMotionState &EstimateBodyMotion(const ChassisCycleInput &input,
-                                              ChassisControlOutput &output);
+                                              ChassisControlOutput &output,
+                                              bool allow_wheel_observation = true);
     // 更新遥控参考及 yaw 滤波，形成 LQR 所需的运动跟踪误差。
     MotionTracking UpdateMotionReferences(const ChassisCycleInput &input,
                                           const BodyMotionState &motion);
@@ -97,7 +110,7 @@ class BalanceController {
     double balance_pitch_reference_ = 0.0;
     double balance_roll_reference_ = 0.0;
 
-    // 运动估计与平移参考：Reset 同时清空估计位移及目标位移。
+    // Reset 清空估计与目标；动作交接保留估计，并同步目标位移。
     BodyMotionEstimator body_motion_estimator_;
     uint32_t last_motion_imu_sequence_ = 0;
     double target_body_speed_ = 0.0;

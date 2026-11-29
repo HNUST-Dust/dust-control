@@ -47,11 +47,21 @@ void EthercatTransmitter::SealRegistration() {
 }
 void EthercatTransmitter::Activate(uint64_t now_ns) {
     const std::lock_guard lock(mutex_);
-    if (!started_ && !stopped_) {
+    if (!stopped_ && !communication_ready_) {
+        // Never carry a command collected during the handshake into operation.
+        batch_ = {};
         started_ = true;
-        started_ns_ = now_ns;
+        started_ns_ = generated_ns_ = now_ns;
         active_ = true;
+        communication_ready_ = true;
     }
+}
+void EthercatTransmitter::Suspend(uint64_t now_ns) {
+    const std::lock_guard lock(mutex_);
+    communication_ready_ = false;
+    ++generation_;
+    batch_ = {};
+    started_ns_ = generated_ns_ = now_ns;
 }
 void EthercatTransmitter::Fail(const std::string& reason) {
     const std::lock_guard lock(mutex_);
@@ -59,6 +69,7 @@ void EthercatTransmitter::Fail(const std::string& reason) {
         error_ = reason;
     }
     stopped_ = true;
+    communication_ready_ = false;
     active_ = false;
 }
 std::string EthercatTransmitter::error() const {
@@ -66,13 +77,16 @@ std::string EthercatTransmitter::error() const {
     return error_;
 }
 bool EthercatTransmitter::SubmitCan(std::span<const devices::CanFrame> frames,
-                                    uint64_t sequence, uint64_t generated_ns) {
-    const auto now = realtime::MonotonicTimeNs();
+                                    uint64_t sequence, uint64_t generated_ns,
+                                    uint64_t generation) {
     const std::lock_guard lock(mutex_);
+    // Activate/Suspend can advance the deadline while this producer waits for
+    // the lock. Sample now afterwards to avoid unsigned time underflow.
+    const auto now = realtime::MonotonicTimeNs();
     if (!healthy() || !registered_ || frames.size() != groups_.size() ||
         !sequence || sequence <= sequence_ || generated_ns > now ||
-        generated_ns < generated_ns_ || now - generated_ns >= timeout_ns_ ||
-        now - (batch_.valid ? generated_ns_ : started_ns_) >= timeout_ns_) {
+        now - generated_ns >= timeout_ns_ ||
+        now - (sequence_ ? generated_ns_ : started_ns_) >= timeout_ns_) {
         return false;
     }
     for (const auto& group : groups_) {
@@ -82,9 +96,15 @@ bool EthercatTransmitter::SubmitCan(std::span<const devices::CanFrame> frames,
             return false;
         }
     }
+    if (generation != generation_ || generated_ns < started_ns_) {
+        return true;  // Cycle raced a reconnect; do not kill its producer.
+    }
+    if (generated_ns < generated_ns_) return false;
     sequence_ = sequence;
     generated_ns_ = generated_ns;
-    batch_.valid = true;
+    // A cycle can straddle Suspend/Activate. Accept its heartbeat, but discard
+    // targets computed from an earlier communication generation.
+    batch_.valid = communication_ready_ && generation == generation_;
     batch_.sequence = static_cast<uint32_t>(sequence);
     batch_.count = frames.size();
     std::copy(frames.begin(), frames.end(), batch_.frames.begin());

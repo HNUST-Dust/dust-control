@@ -65,9 +65,9 @@ chassis::ChassisCycleInput ResetInput() {
 }
 
 void ResetContracts() {
-    // 从不同历史出发，三个入口都应清除估计、运动参考、yaw 和积分历史。
-    enum class Entry { kHistory, kEnable, kSynchronize };
-    for (auto entry : {Entry::kHistory, Entry::kEnable, Entry::kSynchronize}) {
+    // 完整复位应清除估计；交接参考的连续性由独立用例验证。
+    enum class Entry { kHistory, kEnable };
+    for (auto entry : {Entry::kHistory, Entry::kEnable}) {
         chassis::ChassisConfig config;
         config.leg_length_ki = 250;
         chassis::BalanceController warm(2.0, config), fresh(2.0, config);
@@ -85,15 +85,10 @@ void ResetContracts() {
         if (entry == Entry::kHistory) {
             warm.Reset();
             assert(warm.target_leg_length() == 0.24);
-        } else if (entry == Entry::kEnable) {
+        } else {
             warm.ResetForEnable();
             fresh.ResetForEnable();
             assert(warm.target_leg_length() == config.default_leg_length);
-        } else {
-            warm.SynchronizeReferences(input);
-            fresh.SynchronizeReferences(input);
-            assert(warm.target_leg_length() ==
-                   0.5 * (input.leg.left.length + input.leg.right.length));
         }
         assert(warm.target_yaw_rate() == 0);
         assert(warm.target_yaw_angle() == 0);
@@ -101,10 +96,8 @@ void ResetContracts() {
         // 重复同一个入口不应改变结果，随后验证 yaw 从新采样初始化。
         if (entry == Entry::kHistory) {
             warm.Reset();
-        } else if (entry == Entry::kEnable) {
-            warm.ResetForEnable();
         } else {
-            warm.SynchronizeReferences(input);
+            warm.ResetForEnable();
         }
         input.imu.yaw_deg = -175;
         input.imu.yaw_rate_rad_s = -0.7;
@@ -144,6 +137,85 @@ void ResetContracts() {
     controller.Update(pose, after);
     assert(after.roll_reference == pose.roll);
     assert(expected == Values(controller, after));
+}
+
+// 模拟运动中腾空和落地：对照同输入、不中断的 KF，验证交接没有暗中复位。
+void MotionContinuity() {
+    chassis::ChassisConfig config;
+    config.motion_estimation.acceleration_process_noise = 140.15;
+    config.motion_estimation.bias_random_walk_psd = 1e-6;
+    config.motion_estimation.wheel_speed_variance = .00084406;
+    config.motion_estimation.acceleration_variance = .11021;
+    chassis::BalanceController controller(2.0, config), uninterrupted(2.0, config);
+    auto input = ResetInput();
+    input.feedback_valid = input.imu_fresh = input.support_force_valid = true;
+    input.measured_support_force_n = {60, 60};
+    input.forward_acceleration_valid = true;
+    input.forward_acceleration_mps2 = .2;
+    input.remote.chassis_x = input.remote.chassis_rotate = 0;
+    chassis::ChassisControlOutput actual{}, expected{};
+    const auto same_estimate = [&] {
+        assert(actual.motion.valid && expected.motion.valid);
+        assert(actual.estimated_body_speed == expected.estimated_body_speed);
+        assert(actual.motion.acceleration_mps2 == expected.motion.acceleration_mps2);
+        assert(actual.motion.acceleration_bias_mps2 ==
+               expected.motion.acceleration_bias_mps2);
+        assert(actual.motion.estimated_position == expected.motion.estimated_position);
+        assert(actual.motion.estimation.covariance_diagonal ==
+               expected.motion.estimation.covariance_diagonal);
+    };
+    for (unsigned i = 1; i <= 1000; ++i) {
+        input.imu.sequence = i;
+        controller.UpdateMotionEstimation(input, actual, true);
+        uninterrupted.UpdateMotionEstimation(input, expected, true);
+    }
+    assert(std::abs(actual.estimated_body_speed) > .01);
+    assert(std::abs(actual.motion.estimated_position) > .01);
+    assert(std::abs(actual.motion.acceleration_bias_mps2) > .01);
+    // 进入动作时同步参考也不能重复消费同一帧 IMU。
+    controller.SynchronizeReferences(input);
+    input.forward_acceleration_mps2 = 60;
+    controller.UpdateMotionEstimation(input, actual, false);
+    uninterrupted.UpdateMotionEstimation(input, expected, false);
+    same_estimate();
+    assert(!actual.motion.estimation.acceleration_used);
+    // 即使支撑力仍报告接地，空中轮速也不能进入 KF。动作力矩不被改写。
+    input.wheel_motor_speed_rpm = {6000, -6000};
+    actual.physical_wheel_torque = {.left = .7, .right = -.8};
+    actual.joint_torque.left.b = 1.25;
+    for (unsigned i = 0; i < 50; ++i) {
+        ++input.imu.sequence;
+        input.forward_acceleration_mps2 = .5;
+        controller.UpdateMotionEstimation(input, actual, false);
+        uninterrupted.UpdateMotionEstimation(input, expected, false);
+        same_estimate();
+        assert(!actual.motion.estimation.wheel_speed_used);
+        assert(actual.motion.estimation.acceleration_used);
+    }
+    assert(actual.physical_wheel_torque.left == .7);
+    assert(actual.physical_wheel_torque.right == -.8);
+    assert(actual.joint_torque.left.b == 1.25);
+    const double landing_position = actual.motion.estimated_position;
+    controller.SynchronizeReferences(input);
+    controller.SynchronizeReferences(input);
+    input.wheel_motor_speed_rpm = {120, -90};
+    input.forward_acceleration_mps2 = 60;
+    // 落地冲击新帧：同步后应与未重置 KF 完全一致，而非重新分配初始零偏。
+    ++input.imu.sequence;
+    controller.Update(input, actual);
+    uninterrupted.UpdateMotionEstimation(input, expected, true);
+    same_estimate();
+    assert(actual.motion.estimation.wheel_speed_used);
+    assert(actual.motion.target_position == landing_position);
+    assert(controller.target_yaw_rate() == 0);
+    // 人工重新使能仍执行完整复位。
+    controller.ResetForEnable();
+    chassis::BalanceController fresh(2.0, config);
+    fresh.ResetForEnable();
+    controller.Update(input, actual);
+    fresh.Update(input, expected);
+    same_estimate();
+    assert(Values(controller, actual) == Values(fresh, expected));
 }
 
 void Run(bool trace, double wheel_budget) {
@@ -243,6 +315,7 @@ int main(int argc, char** argv) {
     const bool trace = argc == 2 && std::string_view(argv[1]) == "--trace";
     std::cout << std::setprecision(17);
     ResetContracts();
+    MotionContinuity();
     Run(trace, 0.0);
     Run(trace, 2.0);
 }

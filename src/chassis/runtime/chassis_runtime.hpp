@@ -69,7 +69,7 @@ class ChassisRuntime {
     void Run();
     // 更新绝对唤醒时间；错过周期不补发，超过看门狗期限时抛出异常。
     bool WaitForNextCycle(uint64_t& release, unsigned& late_cycles);
-    ControllerInputs ReadInputs() const;
+    ControllerInputs ReadInputs();
     // 先完成所有板的编码再逐板提交；提交失败时由工作线程故障退出。
     void SubmitMotorTargets(const ChassisControlOutput& output,
                             uint64_t command_sequence, uint64_t tick_start);
@@ -85,5 +85,7 @@ class ChassisRuntime {
     std::atomic<bool> finished_{false};
     std::thread worker_;
     std::string error_;
+    std::array<uint64_t, 6> command_generations_{};
+    bool communication_ready_ = true, communication_changed_ = false;
 };
 }  // namespace dust_control::chassis
