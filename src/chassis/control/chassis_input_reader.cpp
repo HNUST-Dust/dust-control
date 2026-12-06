@@ -127,11 +127,10 @@ void ChassisInputReader::Read(const ControllerInputs &sources,
                      : 0.0;
     input.roll_rate =
         input.imu_fresh ? static_cast<double>(input.imu.roll_rate_rad_s) : 0.0;
+    input.forward_acceleration_sample_valid = false;
     input.forward_acceleration_valid = false;
     input.forward_acceleration_mps2 = 0.;
-    if (config_.forward_acceleration_axis >= 0 && input.imu_fresh &&
-        std::abs(input.imu.yaw_rate_rad_s) <=
-            config_.acceleration_max_yaw_rate) {
+    if (config_.forward_acceleration_axis >= 0 && input.imu_fresh) {
         // Match the LQR forward-speed coordinate, not an assumed IMU body X.
         // On the calibrated HI91 axis, static specific force is +g*sin(pitch).
         // Remove that projection; dynamic logs independently verify the sign.
@@ -140,8 +139,10 @@ void ChassisInputReader::Read(const ControllerInputs &sources,
             (config_.forward_acceleration_sign *
                  input.imu.accel_g[config_.forward_acceleration_axis] -
              std::sin(input.pitch));
-        input.forward_acceleration_valid =
+        input.forward_acceleration_sample_valid =
             std::isfinite(input.forward_acceleration_mps2);
+        input.forward_acceleration_valid = input.forward_acceleration_sample_valid &&
+            std::abs(input.imu.yaw_rate_rad_s) <= config_.acceleration_max_yaw_rate;
     }
     input.theta = {};
     input.theta_rate = {};

@@ -161,6 +161,9 @@ ChassisSupportForceEstimate SupportForceEstimator::Update(
         output.raw_force_n.Get(side) = raw_force;
         output.filtered_force_n.Get(side) = state.filtered_force;
         output.leg_vertical_force_n.Get(side) = leg_vertical_force;
+        // Longitudinal leg-to-wheel force in the estimator sagittal frame.
+        output.longitudinal_leg_force_n.Get(side) =
+            cp * body_force_x + cr * sp * body_force_z;
         output.wheel_vertical_accel_mps2.Get(side) = wheel_vertical_accel;
     }
 

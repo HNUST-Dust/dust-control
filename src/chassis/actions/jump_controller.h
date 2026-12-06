@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #pragma once
 
+#include <array>
 #include <optional>
 
 #include "chassis_config.h"
@@ -22,6 +23,7 @@ struct JumpControllerOutput {
     ChassisControlOutput control;
     // 有值时由总控运行平衡预压缩；control 在该周期不提供动作输出。
     std::optional<double> precompress_leg_length;
+    std::optional<std::array<double, 2>> landing_wheel_weights;
     // 阶段处理后的状态，不能据此推断本周期输出所属阶段。
     JumpPhase phase = JumpPhase::kInit;
     bool finished = false;
@@ -60,8 +62,11 @@ class JumpController {
     double total_elapsed_s_ = 0.0;
     double air_retract_hold_s_ = 0.0;
     double yaw_reference_ = 0.0;
+    double thrust_pitch_wheel_feedforward_nm_ = 0.0;
+    double landing_pitch_feedback_scale_ = 0.0;
     SidePair<double> theta_reference_;
     SidePair<double> retract_reference_;
+    SidePair<double> landing_wheel_support_time_s_;
     FlightController airborne_controller_;
 };
 }  // namespace dust_control::chassis

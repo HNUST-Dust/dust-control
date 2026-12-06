@@ -125,7 +125,9 @@ struct ChassisCycleInput {
     double pitch_rate = 0.0;
     double roll = 0.0;
     double roll_rate = 0.0;
-    // Optional calibrated body-forward acceleration; false is missing, NOT zero.
+    // A calibrated IMU sample can be used for impact detection even when yaw
+    // makes the scalar acceleration model unsuitable for speed fusion.
+    bool forward_acceleration_sample_valid = false;
     bool forward_acceleration_valid = false;
     double forward_acceleration_mps2 = 0.0;
     // theta = 校准腿角 alpha - pitch，单位 rad；对应角速度为 rad/s。
@@ -146,6 +148,9 @@ struct ChassisCycleInput {
     SidePair<double> hip_height_side_m;
     bool support_force_valid = false;
     SidePair<double> measured_support_force_n;
+    SidePair<double> raw_support_force_n;
+    SidePair<double> longitudinal_leg_force_n;
+    double liftoff_elapsed_s = 0.0;
     uint8_t feedback_invalid_mask = 0U;  ///< 安全位：电机超时、IMU 超时、
                                          ///< 左/右运动学无效。
     uint8_t motor_stale_mask =
@@ -211,6 +216,7 @@ struct ChassisSupportForceEstimate {
     SidePair<double> raw_force_n;
     SidePair<double> filtered_force_n;
     SidePair<double> leg_vertical_force_n;
+    SidePair<double> longitudinal_leg_force_n;
     SidePair<double> wheel_vertical_accel_mps2;
     double body_vertical_accel_mps2 = 0.0;
     double world_vertical_specific_force_g = 0.0;

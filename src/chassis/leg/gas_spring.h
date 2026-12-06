@@ -10,22 +10,25 @@
 
 namespace dust_control::chassis {
 
-// 上安装点 P = (offset/AG) * (-Gz, Gx)，与 AG 刚性连接。
-// offset 的符号选择 AG 的安装侧；Q = G + (b/GH)(H-G)。
+// 上安装点 P 与 AG 刚性连接，包含沿 A→G 的分量和有符号法向分量。
+// P = (upper_along_ag/AG) * G + (upper_offset/AG) * (-Gz, Gx)。
+// 下安装点 Q = G + (lower_distance/GH) * (H-G)。
 // 伸长弹簧产生广义力矩 +F * d|Q-P|/dq。
 // 按原始运动学列顺序 [D, B] 返回方向相反的电机补偿力矩。
 inline std::array<double, 2> ComputeGasSpringCompensation(
-    const LegKinematics& leg, double phi_d, double ag, double gh, double offset,
-    double b, double force) {
+    const LegKinematics& leg, double phi_d, double ag, double gh,
+    double upper_along_ag, double upper_offset, double lower_distance, double force) {
     if (!std::isfinite(phi_d) || !std::isfinite(ag) || !std::isfinite(gh) ||
-        !std::isfinite(offset) || !std::isfinite(b) || !std::isfinite(force) ||
-        ag <= 0.0 || gh <= 0.0 || b < 0.0 || b > gh || force <= 0.0) {
+        !std::isfinite(upper_along_ag) || !std::isfinite(upper_offset) ||
+        !std::isfinite(lower_distance) || !std::isfinite(force) ||
+        ag <= 0.0 || gh <= 0.0 || lower_distance < 0.0 ||
+        lower_distance > gh || force <= 0.0) {
         return {};
     }
 
-    const double ratio = b / gh;
-    const double coefficient = 1.0 - ratio;
-    const double normal_ratio = offset / ag;
+    const double ratio = lower_distance / gh;
+    const double coefficient = 1.0 - ratio - upper_along_ag / ag;
+    const double normal_ratio = upper_offset / ag;
     const double gx = ag * std::cos(phi_d);
     const double gz = -ag * std::sin(phi_d);
     const double sx = coefficient * gx + ratio * leg.hx + normal_ratio * gz;
@@ -66,8 +69,8 @@ inline JointPair<double> ConfiguredGasSpringCompensation(
     const auto torque = ComputeGasSpringCompensation(
         input.leg.Get(side),
         JointDLinkAngle(input.joint_position.Get(side).d, config),
-        config.length_ag, config.length_gh, offset,
-        config.gas_spring_lower_distance, force);
+        config.length_ag, config.length_gh, config.gas_spring_upper_along_ag,
+        offset, config.gas_spring_lower_distance, force);
     return {torque[1], torque[0]};
 }
 

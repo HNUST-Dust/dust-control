@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <array>
 #include <optional>
 
 #include "chassis/estimation/body_motion_estimator.h"
@@ -27,12 +28,21 @@ class BalanceController {
     // yaw 参考不在这里采样，而是在下一次 Update 中初始化。
     void SynchronizeReferences(const ChassisCycleInput &input,
                                double position_error = 0.0);
+    void ResumeAfterRecovery(const ChassisCycleInput &input);
+    void BeginJumpPrecompression(const ChassisCycleInput &input);
+    void ResumeAfterAction(const ChassisCycleInput &input,
+                           double position_error, bool landing,
+                           double position_feedback_ramp_s = 0.0);
+    void ResumeAfterJump(const ChassisCycleInput &input, double position_error);
+    void ResumeAfterClimb(const ChassisCycleInput &input, double position_error);
     double PositionReferenceError() const;
+    void UpdateImpactProtection(const ChassisCycleInput &input, bool balancing);
     // 动作期间只推进估计和填充运动诊断，不计算力矩或更新控制参考。
     // 腾空等轮速无物理约束的阶段必须关闭轮速观测。
     void UpdateMotionEstimation(const ChassisCycleInput &input,
                                 ChassisControlOutput &output,
-                                bool allow_wheel_observation);
+                                bool allow_wheel_observation,
+                                std::optional<std::array<double, 2>> landing_wheel_weights = {});
     void Update(const ChassisCycleInput &input, ChassisControlOutput &output,
                 const ExternalSupportForceCommand *external_support = nullptr,
                 bool allow_lqr = true);
@@ -71,6 +81,10 @@ class BalanceController {
         double target_leg_length_rate;
     };
 
+    bool ReacquireClimbSpeed(const BodyMotionObservation &observation);
+    bool climb_speed_pending_ = false;
+    double climb_speed_ready_s_ = 0.0;
+
     void ResetControlHistory(double position_reference);
     void RecordMotionDiagnostics(const BodyMotionState &motion,
                                   ChassisControlOutput &output) const;
@@ -82,7 +96,8 @@ class BalanceController {
         ChassisControlOutput &output);
     const BodyMotionState &EstimateBodyMotion(const ChassisCycleInput &input,
                                               ChassisControlOutput &output,
-                                              bool allow_wheel_observation = true);
+                                              bool allow_wheel_observation = true,
+                                              std::optional<std::array<double, 2>> landing_wheel_weights = {});
     // 更新遥控参考及 yaw 滤波，形成 LQR 所需的运动跟踪误差。
     MotionTracking UpdateMotionReferences(const ChassisCycleInput &input,
                                           const BodyMotionState &motion);
@@ -95,6 +110,7 @@ class BalanceController {
                             const ExternalSupportForceCommand *external_support = nullptr,
                             bool allow_extensions = true);
     // 每侧独立维护腿长积分，再将支撑力和姿态力矩映射为关节力矩。
+    bool IsSupportForceTrusted(const ChassisCycleInput &input, Side side) const;
     void ComputeLegOutput(const ChassisCycleInput &input, Side side,
                           double target_leg_length_rate,
                           const ExternalSupportForceCommand *external_support,
@@ -106,6 +122,8 @@ class BalanceController {
 
     // 腿长与姿态参考：Reset 保留，使能/动作交接入口负责重新设置。
     double target_leg_length_ = 0.0;
+    std::optional<double> post_climb_leg_length_;
+    double held_climb_leg_command_ = 0.0;
     double balance_theta_reference_ = 0.0;
     double balance_pitch_reference_ = 0.0;
     double balance_roll_reference_ = 0.0;
@@ -115,6 +133,14 @@ class BalanceController {
     uint32_t last_motion_imu_sequence_ = 0;
     double target_body_speed_ = 0.0;
     double target_body_position_ = 0.0;
+    double landing_buffer_s_ = 0.0;
+    double landing_position_ramp_s_ = 0.0;
+    double jump_landing_stop_remaining_s_ = 0.0;
+    std::array<uint64_t, 3> impact_samples_us_{};
+    uint32_t last_impact_imu_sequence_ = 0;
+    int impact_candidate_direction_ = 0;
+    int impact_blocked_direction_ = 0;
+    double impact_wheel_hold_s_ = 0.0;
 
     // yaw 参考：Reset 清空，下一次 Update 用新采样初始化目标角。
     double target_yaw_rate_ = 0.0;

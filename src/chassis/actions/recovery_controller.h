@@ -39,6 +39,11 @@ class RecoveryController {
     void Reset();
     RecoveryControllerOutput Update(const ChassisCycleInput &input,
                                     RecoveryGimbalStatus gimbal = {});
+    double phase_elapsed_s() const { return phase_elapsed_s_; }
+    double upright_elapsed_s() const { return upright_elapsed_s_; }
+    const SidePair<double>& leg_angle_reference() const {
+        return leg_angle_reference_;
+    }
     RecoveryPhase phase() const {
         return phase_;
     }
@@ -59,6 +64,7 @@ class RecoveryController {
     void EnterPhase(RecoveryPhase phase, const ChassisCycleInput &input);
     void UpdatePhase(const ChassisCycleInput &input,
                      const RecoveryGimbalStatus &gimbal, double dt);
+    void ResetTurnoverAlignment(const ChassisCycleInput &input);
     void UpdateTurnOver(const ChassisCycleInput &input,
                         const RecoveryGimbalStatus &gimbal, double dt);
     void UpdateSwing(const ChassisCycleInput &input, double dt);
@@ -71,12 +77,14 @@ class RecoveryController {
     double phase_elapsed_s_ = 0.0;
     double ready_elapsed_s_ = 0.0;
     double upright_elapsed_s_ = 0.0;
+    double turnover_settled_elapsed_s_ = 0.0;
     double turnover_stuck_elapsed_s_ = 0.0;
-    double turnover_progress_ = 0.0;
+    double turnover_angle_ = 0.0;
+    bool turnover_aligned_ = false;
+    bool turnover_upright_hold_ = false;
     int turnover_direction_ = 1;
     uint32_t turnover_reversals_ = 0U;
     bool reference_initialized_ = false;
-    SidePair<double> phase_start_angle_{};
     SidePair<double> leg_length_reference_{};
     SidePair<double> leg_angle_reference_{};
     SidePair<double> swing_stuck_elapsed_s_{};

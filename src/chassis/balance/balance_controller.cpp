@@ -16,6 +16,17 @@ namespace {
 constexpr double kBalanceThetaReferenceRate = 1.0;
 constexpr double kBalancePitchReferenceRate = 0.6;
 constexpr double kPositionErrorLimit = 0.15;
+constexpr double kClimbSpeedReadyS = 0.020;
+constexpr double kClimbWheelAgreementMps = 0.35;
+constexpr double kLandingBufferS = 0.30;
+constexpr double kJumpLandingStopWindowS = 0.75;
+constexpr double kJumpPrecompressRetentionRampStartMps = 1.30;
+constexpr double kJumpPrecompressRetentionRampEndMps = 1.50;
+constexpr double kImpactDecelerationMps2 = 30.0;
+constexpr uint64_t kImpactWindowUs = 5000;
+constexpr double kImpactMinApproachSpeedMps = 0.4;
+constexpr double kImpactMaxSpeedRatio = 1.5;
+constexpr double kImpactWheelHoldS = 0.10;
 constexpr double kYawRateFilterCutoffHz = 20.0;
 constexpr double kDifferentialLegTorqueLimit = 4.0;
 constexpr double kRollReferenceRateDegPerSec = 30.0;
@@ -25,6 +36,9 @@ constexpr double kRollCompensationSign = 1;
 namespace dust_control::chassis {
 namespace {
 using namespace chassis_config;
+
+constexpr double kSpinYawDerateStart = 5.0 * kDegToRad;
+constexpr double kSpinYawDerateStop = 12.0 * kDegToRad;
 
 double MoveToward(double current, double target, double max_delta) {
     return current + std::clamp(target - current, -max_delta, max_delta);
@@ -68,13 +82,25 @@ BalanceController::BalanceController(double wheel_torque_limit,
 void BalanceController::Reset() {
     // target_leg_length_ 和三项姿态参考由交接入口管理，此处有意保留。
     body_motion_estimator_.Reset();
+    post_climb_leg_length_.reset();
+    held_climb_leg_command_ = 0.0;
+    climb_speed_pending_ = false;
+    climb_speed_ready_s_ = 0.0;
     last_motion_imu_sequence_ = 0;
+    impact_samples_us_ = {};
+    last_impact_imu_sequence_ = 0;
+    impact_candidate_direction_ = 0;
+    impact_blocked_direction_ = 0;
+    impact_wheel_hold_s_ = 0.0;
     ResetControlHistory(0.0);
 }
 
 void BalanceController::ResetControlHistory(double position_reference) {
     target_body_speed_ = 0.0;
     target_body_position_ = position_reference;
+    landing_buffer_s_ = 0.0;
+    landing_position_ramp_s_ = 0.0;
+    jump_landing_stop_remaining_s_ = 0.0;
 
     target_yaw_rate_ = 0.0;
     target_yaw_angle_ = 0.0;
@@ -103,6 +129,67 @@ double BalanceController::PositionReferenceError() const {
     return target_body_position_ - body_motion_estimator_.state().position;
 }
 
+void BalanceController::UpdateImpactProtection(const ChassisCycleInput &input,
+                                              bool balancing) {
+    impact_wheel_hold_s_ = std::max(0.0, impact_wheel_hold_s_ - input.dt);
+    const double command = input.remote.run && input.requested_enable && !input.remote.fast_spin
+        ? ApplyRemoteDeadband(input.remote.chassis_x, config_) : 0.0;
+    const int direction = (command > 0.0) - (command < 0.0);
+    if (direction != impact_blocked_direction_) {
+        impact_blocked_direction_ = 0;
+    }
+
+    if (!balancing || impact_blocked_direction_ || impact_wheel_hold_s_ > 0.0 ||
+        !input.requested_enable || !input.remote.run || input.remote.fast_spin ||
+        !input.feedback_valid || !input.forward_acceleration_sample_valid) {
+        impact_samples_us_ = {};
+        impact_candidate_direction_ = 0;
+        return;
+    }
+    if (input.imu.sequence == last_impact_imu_sequence_) {
+        return;
+    }
+    last_impact_imu_sequence_ = input.imu.sequence;
+    const uint64_t sample_us = input.imu.precise_timestamp_us;
+    const uint64_t latest_hit_us = impact_samples_us_.back();
+    if (sample_us <= latest_hit_us) {
+        return;
+    }
+    if (sample_us - latest_hit_us >= kImpactWindowUs) {
+        impact_samples_us_ = {};
+        impact_candidate_direction_ = 0;
+    }
+
+    const double approach_speed = body_motion_estimator_.state().speed;
+    const int approach_direction = impact_candidate_direction_ ? impact_candidate_direction_
+        : (approach_speed > 0.0) - (approach_speed < 0.0);
+    const double deceleration = -approach_direction * input.forward_acceleration_mps2;
+    if (!(deceleration >= kImpactDecelerationMps2)) {
+        return;
+    }
+    // Snapshot the approach before admitting the first shock sample. A hit can
+    // change yaw and speed while the remaining IMU frames are still arriving.
+    if (!impact_candidate_direction_) {
+        const bool credible_approach = body_motion_estimator_.diagnostics().valid &&
+            std::abs(approach_speed) >= kImpactMinApproachSpeedMps &&
+            std::abs(approach_speed) <= kImpactMaxSpeedRatio * config_.max_body_speed &&
+            yaw_rate_filter_initialized_ &&
+            std::abs(filtered_yaw_rate_) <= config_.acceleration_max_yaw_rate;
+        if (!credible_approach) {
+            return;
+        }
+        impact_candidate_direction_ = approach_direction;
+    }
+    impact_samples_us_ = {impact_samples_us_[1], impact_samples_us_[2], sample_us};
+    if (impact_samples_us_.front() != 0 &&
+        sample_us - impact_samples_us_.front() < kImpactWindowUs) {
+        impact_blocked_direction_ = direction == impact_candidate_direction_ ? direction : 0;
+        impact_wheel_hold_s_ = kImpactWheelHoldS;
+        impact_samples_us_ = {};
+        impact_candidate_direction_ = 0;
+    }
+}
+
 void BalanceController::SynchronizeReferences(const ChassisCycleInput &input,
                                               double position_error) {
     target_leg_length_ = 0.5 * (input.leg.left.length + input.leg.right.length);
@@ -111,6 +198,85 @@ void BalanceController::SynchronizeReferences(const ChassisCycleInput &input,
     balance_roll_reference_ = input.roll;
     // 动作交接只同步控制参考；运动状态、协方差及 IMU 去重历史连续。
     ResetControlHistory(body_motion_estimator_.state().position + position_error);
+}
+
+void BalanceController::ResumeAfterRecovery(const ChassisCycleInput &input) {
+    Reset();
+    SynchronizeReferences(input);
+}
+
+void BalanceController::BeginJumpPrecompression(const ChassisCycleInput &input) {
+    if (ApplyRemoteDeadband(input.remote.chassis_x, config_) != 0.0) {
+        ResumeAfterAction(input, 0.0, false);
+        double retention = config_.jump_precompress_speed_retention;
+        if (config_.jump_precompress_high_speed_retention) {
+            // High-speed forward jumps benefit from retaining more speed during preload.
+            const double blend = std::clamp(
+                (target_body_speed_ - kJumpPrecompressRetentionRampStartMps) /
+                    (kJumpPrecompressRetentionRampEndMps - kJumpPrecompressRetentionRampStartMps),
+                0.0, 1.0);
+            retention = std::lerp(retention, *config_.jump_precompress_high_speed_retention, blend);
+        }
+        target_body_speed_ *= retention;
+    } else {
+        SynchronizeReferences(input);
+    }
+}
+
+void BalanceController::ResumeAfterAction(const ChassisCycleInput &input,
+                                          double position_error, bool landing,
+                                          double position_feedback_ramp_s) {
+    SynchronizeReferences(input, position_error);
+    if (!climb_speed_pending_ && body_motion_estimator_.diagnostics().valid) {
+        target_body_speed_ = std::clamp(body_motion_estimator_.state().speed,
+                                        -config_.max_body_speed,
+                                        config_.max_body_speed);
+    }
+    if (landing) {
+        landing_position_ramp_s_ = position_feedback_ramp_s;
+        landing_buffer_s_ = kLandingBufferS + landing_position_ramp_s_;
+    }
+}
+
+void BalanceController::ResumeAfterJump(const ChassisCycleInput &input,
+                                        double position_error) {
+    ResumeAfterAction(input, position_error, true, config_.jump_landing_position_ramp_s);
+    if (config_.jump_landing_neutral_deceleration_mps2 > config_.body_acceleration_limit) {
+        jump_landing_stop_remaining_s_ = kJumpLandingStopWindowS;
+    }
+}
+
+void BalanceController::ResumeAfterClimb(const ChassisCycleInput &input,
+                                         double position_error) {
+    body_motion_estimator_.Reset();
+    SynchronizeReferences(input, position_error);
+    post_climb_leg_length_ = std::clamp(config_.post_climb_leg_length,
+                                      config_.min_commanded_leg_length,
+                                      config_.max_commanded_leg_length);
+    held_climb_leg_command_ = ApplyRemoteDeadband(input.remote.leg_length_delta, config_);
+    climb_speed_pending_ = true;
+    climb_speed_ready_s_ = 0.0;
+}
+
+bool BalanceController::ReacquireClimbSpeed(
+    const BodyMotionObservation &observation) {
+    const auto [left, right] = observation.center_speed_mps;
+    const auto [left_support, right_support] = observation.support_fraction;
+    const double min_support = config_.motion_estimation.contact.contact_on_fraction;
+    const double max_speed = 2.0 * config_.max_body_speed;
+    const bool ready = observation.wheel_valid[0] && observation.wheel_valid[1] &&
+                       observation.yaw_valid && observation.support_valid &&
+                       left_support >= min_support && right_support >= min_support &&
+                       std::abs(left) <= max_speed && std::abs(right) <= max_speed &&
+                       std::abs(left - right) <= kClimbWheelAgreementMps &&
+                       observation.dt_s > 0.0 && observation.dt_s <= .02;
+    climb_speed_ready_s_ = ready ? climb_speed_ready_s_ + observation.dt_s : 0.0;
+    if (climb_speed_ready_s_ < kClimbSpeedReadyS) {
+        return false;
+    }
+    body_motion_estimator_.Reset(0.5 * (left + right));
+    climb_speed_pending_ = false;
+    return true;
 }
 
 void BalanceController::Update(
@@ -136,8 +302,10 @@ void BalanceController::Update(
 
 void BalanceController::UpdateMotionEstimation(
     const ChassisCycleInput &input, ChassisControlOutput &output,
-    bool allow_wheel_observation) {
-    const auto &motion = EstimateBodyMotion(input, output, allow_wheel_observation);
+    bool allow_wheel_observation,
+    std::optional<std::array<double, 2>> landing_wheel_weights) {
+    const auto &motion = EstimateBodyMotion(input, output, allow_wheel_observation,
+                                           landing_wheel_weights);
     RecordMotionDiagnostics(motion, output);
 }
 
@@ -198,7 +366,8 @@ void BalanceController::UpdateAttitudeReferences(
 
 const BodyMotionState &BalanceController::EstimateBodyMotion(
     const ChassisCycleInput &input, ChassisControlOutput &output,
-    bool allow_wheel_observation) {
+    bool allow_wheel_observation,
+    std::optional<std::array<double, 2>> landing_wheel_weights) {
     // 结合轮速和腿部运动补偿估计机体前向速度。
     const SidePair<double> sin_theta = {
         .left = std::sin(input.theta.left),
@@ -255,19 +424,38 @@ const BodyMotionState &BalanceController::EstimateBodyMotion(
     // IMU yaw positive CCW: v_left=v_center-d*yaw_rate.
     observation.center_speed_mps = {body_speed.left + yaw_speed,
                                     body_speed.right - yaw_speed};
-    const bool wheel_valid = input.feedback_valid && allow_wheel_observation;
-    observation.wheel_valid = {wheel_valid, wheel_valid};
+    const double maximum_wheel_speed = kImpactMaxSpeedRatio * config_.max_body_speed;
+    const bool wheel_speed_plausible = !impact_blocked_direction_ ||
+        (std::abs(observation.center_speed_mps[0]) <= maximum_wheel_speed &&
+         std::abs(observation.center_speed_mps[1]) <= maximum_wheel_speed);
+    const bool wheel_valid = input.feedback_valid &&
+        impact_wheel_hold_s_ <= 0.0 && wheel_speed_plausible;
+    if (landing_wheel_weights) {
+        observation.landing_wheel_weights = landing_wheel_weights;
+        observation.wheel_valid = {wheel_valid && (*landing_wheel_weights)[0] > 0.0,
+                                   wheel_valid && (*landing_wheel_weights)[1] > 0.0};
+    } else {
+        observation.wheel_valid = {wheel_valid && allow_wheel_observation,
+                                   wheel_valid && allow_wheel_observation};
+    }
     observation.support_valid = input.support_force_valid;
     const double weight = config_.robot_mass * kGravity;
     observation.support_fraction = {
         input.measured_support_force_n.left / weight,
         input.measured_support_force_n.right / weight};
-    observation.acceleration_valid = input.forward_acceleration_valid;
+    observation.acceleration_valid = input.forward_acceleration_valid &&
+        config_.forward_acceleration_fusion_enabled &&
+        !impact_candidate_direction_ && impact_wheel_hold_s_ <= 0.0 &&
+        std::abs(input.forward_acceleration_mps2) < kImpactDecelerationMps2;
     observation.forward_acceleration_mps2 = input.forward_acceleration_mps2;
     observation.acceleration_new_sample =
         input.imu.sequence != last_motion_imu_sequence_;
-    if (input.forward_acceleration_valid) {
+    observation.decay_unobserved_acceleration = input.remote.fast_spin;
+    if (observation.acceleration_valid) {
         last_motion_imu_sequence_ = input.imu.sequence;
+    }
+    if (climb_speed_pending_ && !ReacquireClimbSpeed(observation)) {
+        return body_motion_estimator_.state();
     }
     const BodyMotionState &motion = body_motion_estimator_.Update(observation);
     output.estimated_body_speed = motion.speed;
@@ -291,25 +479,56 @@ BalanceController::MotionTracking BalanceController::UpdateMotionReferences(
             ? ApplyRemoteDeadband(input.remote.leg_length_delta, config_)
             : 0.0;
     const double previous_target_leg_length = target_leg_length_;
-    target_leg_length_ = std::clamp(
-        target_leg_length_ +
-            leg_length_command * kLegLengthCommandRate * input.dt,
-        config_.min_commanded_leg_length, config_.max_commanded_leg_length);
+    if (leg_length_command == 0.0) {
+        held_climb_leg_command_ = 0.0;
+    } else if (leg_length_command * held_climb_leg_command_ <= 0.0) {
+        post_climb_leg_length_.reset();
+        held_climb_leg_command_ = 0.0;
+    }
+    const double max_leg_length_delta = kLegLengthCommandRate * input.dt;
+    if (post_climb_leg_length_) {
+        target_leg_length_ = MoveToward(target_leg_length_, *post_climb_leg_length_,
+                                        max_leg_length_delta);
+    } else {
+        target_leg_length_ += leg_length_command * max_leg_length_delta;
+    }
+    target_leg_length_ = std::clamp(target_leg_length_,
+                                    config_.min_commanded_leg_length,
+                                    config_.max_commanded_leg_length);
     const double target_leg_length_rate =
         input.dt > 0.0
             ? (target_leg_length_ - previous_target_leg_length) / input.dt
             : 0.0;
-    target_body_speed_ =
-        MoveToward(target_body_speed_, body_command * config_.max_body_speed,
-                   config_.body_acceleration_limit * input.dt);
+    const bool impact_translation_held = impact_blocked_direction_ || impact_wheel_hold_s_ > 0.0;
+    if (impact_translation_held) {
+        target_body_speed_ = 0.0;
+        target_body_position_ = motion.position;
+    } else {
+        const bool jump_landing_stop =
+            jump_landing_stop_remaining_s_ > 0.0 && body_command == 0.0;
+        const double speed_rate = jump_landing_stop
+            ? config_.jump_landing_neutral_deceleration_mps2 : config_.body_acceleration_limit;
+        target_body_speed_ =
+            MoveToward(target_body_speed_,
+                       climb_speed_pending_ ? 0.0 : body_command * config_.max_body_speed,
+                       speed_rate * input.dt);
+    }
+    jump_landing_stop_remaining_s_ = std::max(0.0, jump_landing_stop_remaining_s_ - input.dt);
     /*
      * 当前遥控正转向使左轮向前、右轮向后，对应顺时针 yaw。
      * IMU 坐标以逆时针为正，因此目标 yaw-rate 在这里取反号，
      * 保持操作手现有的摇杆方向不变。
      */
-    target_yaw_rate_ =
-        MoveToward(target_yaw_rate_, -turn_command * config_.max_yaw_rate(),
-                   config_.yaw_acceleration_limit() * input.dt);
+    double yaw_command_scale = 1.0;
+    if (input.remote.fast_spin) {
+        const double theta_difference =
+            std::abs(std::remainder(input.theta.left - input.theta.right, kTwoPi));
+        yaw_command_scale = std::clamp((kSpinYawDerateStop - theta_difference) /
+            (kSpinYawDerateStop - kSpinYawDerateStart), 0.0, 1.0);
+    }
+    target_yaw_rate_ = MoveToward(
+        target_yaw_rate_, -turn_command * config_.max_yaw_rate() * yaw_command_scale,
+        config_.yaw_acceleration_limit() * input.dt);
     const double measured_yaw =
         static_cast<double>(input.imu.yaw_deg) * kDegToRad;
     if (!yaw_reference_initialized_) {
@@ -317,8 +536,14 @@ BalanceController::MotionTracking BalanceController::UpdateMotionReferences(
         yaw_reference_initialized_ = true;
     }
 
-    target_yaw_angle_ =
-        std::remainder(target_yaw_angle_ + target_yaw_rate_ * input.dt, kTwoPi);
+    if (yaw_command_scale < 1.0) {
+        // Let the rate loop slow the spin without accumulating a yaw angle
+        // error that would demand another burst of steering when it recovers.
+        target_yaw_angle_ = measured_yaw;
+    } else {
+        target_yaw_angle_ =
+            std::remainder(target_yaw_angle_ + target_yaw_rate_ * input.dt, kTwoPi);
+    }
     const double raw_yaw_rate = static_cast<double>(input.imu.yaw_rate_rad_s);
     if (!yaw_rate_filter_initialized_) {
         filtered_yaw_rate_ = raw_yaw_rate;
@@ -339,8 +564,15 @@ BalanceController::MotionTracking BalanceController::UpdateMotionReferences(
         std::clamp(motion.position - target_body_position_,
                    -kPositionErrorLimit, kPositionErrorLimit);
 
-    return {.position_error = position_error,
-            .speed_error = motion.speed - target_body_speed_,
+    double position_feedback = landing_buffer_s_ > 1e-9 ? 0.0 : 1.0;
+    if (landing_position_ramp_s_ > 0.0) {
+        position_feedback = std::clamp(
+            1.0 - landing_buffer_s_ / landing_position_ramp_s_, 0.0, 1.0);
+    }
+    landing_buffer_s_ = std::max(0.0, landing_buffer_s_ - input.dt);
+    return {.position_error = climb_speed_pending_ ? 0.0 : position_feedback * position_error,
+            .speed_error = (climb_speed_pending_ || impact_translation_held)
+                               ? 0.0 : motion.speed - target_body_speed_,
             .yaw_error = yaw_tracking_error,
             .yaw_rate_error = yaw_rate_error,
             .target_leg_length_rate = target_leg_length_rate};
@@ -408,17 +640,34 @@ bool BalanceController::ComputeLqrOutput(const ChassisCycleInput &input,
     const double model_roll_rate = config_.lqr_roll_sign * input.roll_rate;
     const double mean_length =
         0.5 * (input.leg.left.length + input.leg.right.length);
-    const auto evaluation = lqr_schedule_->Evaluate(mean_length);
+    auto evaluation = lqr_schedule_->Evaluate(mean_length);
     diag.endpoint_gain = evaluation.clamped;
     if (!evaluation.valid) {
         diag.status = LqrStatus::kNumericalFailure;
         return false;
     }
-    const bool supported = input.support_force_valid &&
-        std::isfinite(input.measured_support_force_n.left) &&
-        std::isfinite(input.measured_support_force_n.right) &&
-        input.measured_support_force_n.left >= 0.1*config_.robot_mass*kGravity &&
-        input.measured_support_force_n.right >= 0.1*config_.robot_mass*kGravity;
+    const double support_threshold = 0.1 * config_.robot_mass * kGravity;
+    const auto loaded = [&](Side side) {
+        return IsSupportForceTrusted(input, side) &&
+               input.measured_support_force_n.Get(side) >= support_threshold;
+    };
+    const bool left_loaded = loaded(Side::kLeft);
+    const bool right_loaded = loaded(Side::kRight);
+    const bool supported = left_loaded && right_loaded;
+    const double single_support_limit = config_.single_support_roll_force_limit;
+    const bool single_support_roll =
+        allow_extensions && !external_support && single_support_limit > 0.0 &&
+        left_loaded != right_loaded &&
+        IsSupportForceTrusted(input, Side::kLeft) &&
+        IsSupportForceTrusted(input, Side::kRight);
+    const auto can_steer = [&](Side side) {
+        return loaded(side) ||
+               !config_.IsSupportForceLegLengthTrusted(input.leg.Get(side).length);
+    };
+    // A mechanical stop makes the force estimate ambiguous, but does not
+    // by itself establish that the wheels are unloaded.
+    const bool yaw_enabled = input.support_force_valid &&
+                             can_steer(Side::kLeft) && can_steer(Side::kRight);
     const bool extension_eligible = allow_extensions && !external_support && height.valid &&
         std::abs(height.ground_mismatch_m) <= .015 && supported;
     if (extension_eligible) lqr_support_elapsed_s_ += input.dt;
@@ -473,18 +722,26 @@ bool BalanceController::ComputeLqrOutput(const ChassisCycleInput &input,
     reference.feedforward[Lqr::kLeftVerticalForce] =
         reference.feedforward[Lqr::kRightVerticalForce] =
             0.5 * config_.robot_mass * kGravity;
-    if (!supported) {
+    if (!yaw_enabled) {
         measured[Lqr::kYaw] = reference.state[Lqr::kYaw] = 0.;
         measured[Lqr::kYawRate] = reference.state[Lqr::kYawRate] = 0.;
     }
-    if (!height_active) {
-        // Mask the error contribution, never replace an unavailable height with a real measurement.
+    if (!height_active && !single_support_roll) {
         measured[Lqr::kRoll] = reference.state[Lqr::kRoll] = 0.;
         measured[Lqr::kRollRate] = reference.state[Lqr::kRollRate] = 0.;
+    }
+    if (!height_active) {
         measured[Lqr::kHeight] = reference.state[Lqr::kHeight] = 0.;
         measured[Lqr::kHeightRate] = reference.state[Lqr::kHeightRate] = 0.;
         reference.feedforward[Lqr::kLeftVerticalForce] = 0.;
         reference.feedforward[Lqr::kRightVerticalForce] = 0.;
+    }
+    if (single_support_roll) {
+        // Keep the roll columns in the leg-force rows only. The remaining
+        // states retain their usual torque outputs.
+        auto &gain = evaluation.design.gain;
+        gain.block<Lqr::kLeftVerticalForce, 2>(0, Lqr::kRoll).setZero();
+        gain.block<2, Lqr::kRoll>(Lqr::kLeftVerticalForce, 0).setZero();
     }
     Lqr::Limits limits;
     limits.lower << -wheel_torque_limit_, -wheel_torque_limit_,
@@ -512,6 +769,14 @@ bool BalanceController::ComputeLqrOutput(const ChassisCycleInput &input,
                            result.requested[Lqr::kRightBodyOnLegTorque],
                            candidate);
     candidate.roll_compensation_force = 0.;
+    if (single_support_roll) {
+        // Feedback is signed before the absolute ground-force limits apply.
+        const double differential_force = 0.5 *
+            (result.feedback[Lqr::kLeftVerticalForce] -
+             result.feedback[Lqr::kRightVerticalForce]);
+        candidate.roll_compensation_force = std::clamp(
+            differential_force, -single_support_limit, single_support_limit);
+    }
     ComputeLegOutput(input, Side::kLeft, tracking.target_leg_length_rate, external_support, candidate);
     ComputeLegOutput(input, Side::kRight, tracking.target_leg_length_rate, external_support, candidate);
     const auto length_joint_torque = candidate.joint_torque;
@@ -520,7 +785,7 @@ bool BalanceController::ComputeLqrOutput(const ChassisCycleInput &input,
         candidate.physical_wheel_torque.Get(side) =
             std::clamp(candidate.physical_wheel_torque.Get(side),
                        -wheel_torque_limit_, wheel_torque_limit_);
-        if (input.support_force_valid && std::isfinite(input.measured_support_force_n.Get(side)) &&
+        if (IsSupportForceTrusted(input, side) &&
             input.measured_support_force_n.Get(side) < .1*config_.robot_mass*kGravity) {
             candidate.physical_wheel_torque.Get(side) = 0.;
         }
@@ -571,15 +836,26 @@ bool BalanceController::ComputeLqrOutput(const ChassisCycleInput &input,
             if (lqr_blend_ >= 1.) side_state_.Get(side).leg_length_integral_force = 0.;
         }
     }
-    candidate.roll_compensation_force = external_support
-        ? .5*(external_support->left_force_n-external_support->right_force_n)
-        : .5*(diag.requested_vertical_force_n.left-diag.requested_vertical_force_n.right);
+    if (external_support) {
+        candidate.roll_compensation_force =
+            .5*(external_support->left_force_n-external_support->right_force_n);
+    } else if (height_active) {
+        candidate.roll_compensation_force =
+            .5*(diag.requested_vertical_force_n.left-diag.requested_vertical_force_n.right);
+    }
     diag.status =
         external_support ? LqrStatus::kExternalSupport :
         !allow_extensions ? LqrStatus::kAction :
         !height_active ? LqrStatus::kDegraded :
         LqrStatus::kActive;
     return true;
+}
+
+bool BalanceController::IsSupportForceTrusted(const ChassisCycleInput &input,
+                                               Side side) const {
+    return input.support_force_valid &&
+           config_.IsSupportForceLegLengthTrusted(input.leg.Get(side).length) &&
+           std::isfinite(input.measured_support_force_n.Get(side));
 }
 
 void BalanceController::ComputeLegOutput(
@@ -601,8 +877,9 @@ void BalanceController::ComputeLegOutput(
             state.leg_length_integral_force, length_error, input.dt, config_);
     }
     double support_share = .5;
-    if (input.support_force_valid &&
-        std::isfinite(input.measured_support_force_n.left) && std::isfinite(input.measured_support_force_n.right)) {
+    // Keep nominal gravity feedforward when either leg is against a stop.
+    if (IsSupportForceTrusted(input, Side::kLeft) &&
+        IsSupportForceTrusted(input, Side::kRight)) {
         const double threshold = .1*config_.robot_mass*kGravity;
         const bool left_contact = input.measured_support_force_n.left >= threshold;
         const bool right_contact = input.measured_support_force_n.right >= threshold;

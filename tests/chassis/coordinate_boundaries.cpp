@@ -131,6 +131,27 @@ chassis::ChassisCycleInput ReadInput(bool trace,
     }
     return input;
 }
+void CadGasSpringCompensation() {
+    chassis::ChassisConfig config;
+    // Chassis3 CAD projection and the matching motor angles at qpos=0.
+    config.length_ad = 0.0892297657233;
+    config.length_cd = 0.1118818879618;
+    chassis::ChassisCycleInput input{};
+    input.joint_position = {{0.5103501818441045, -0.7199505686785193},
+                            {2.6312424717456544, -2.421642084911274}};
+    for (auto side : {chassis::Side::kLeft, chassis::Side::kRight}) {
+        const auto& angle = input.joint_position.Get(side);
+        const auto branch =
+            config.leg_hardware(side == chassis::Side::kRight).kinematic_branch;
+        assert(chassis::ComputeLegKinematics(
+            angle.d, angle.b, 0.0, 0.0, branch, input.leg.Get(side), config));
+        const auto torque = chassis::ConfiguredGasSpringCompensation(side, input, config);
+        // Reference from finite differences of the CAD pivot-to-pivot distance at 300 N.
+        assert(std::abs(torque.b + branch * 12.72) < 1e-3);
+        assert(std::abs(torque.d - branch * 12.72) < 1e-3);
+    }
+}
+
 void OutputBoundary(bool trace, const chassis::ChassisCycleInput& input,
                     chassis::ChassisConfig config) {
     for (double limit : {54.0, 3.0}) {
@@ -157,6 +178,7 @@ void OutputBoundary(bool trace, const chassis::ChassisCycleInput& input,
                         input.joint_position.Get(side).d +
                             config.joint_d_zero_offset,
                         config.length_ag, config.length_gh,
+                        config.gas_spring_upper_along_ag,
                         right ? config.gas_spring_right_upper_offset
                               : config.gas_spring_left_upper_offset,
                         config.gas_spring_lower_distance,
@@ -246,6 +268,7 @@ int main(int argc, char** argv) {
     config.gas_spring_left_force = 17;
     config.gas_spring_right_force = 29;
     const auto input = ReadInput(trace, config);
+    CadGasSpringCompensation();
     OutputBoundary(trace, input, config);
     OutputSafetyGates(input, config);
 }

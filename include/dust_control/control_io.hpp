@@ -25,6 +25,12 @@ struct ImuFeedback {
     std::array<double, 4> world_from_body_wxyz{1.0, 0.0, 0.0, 0.0};
 };
 
+struct WheelGroundForce {
+    // World-up force in newtons, in controller left/right order.
+    double left_n = 0.0;
+    double right_n = 0.0;
+};
+
 struct ChassisFeedback {
     std::optional<AxisFeedback> left_wheel;
     std::optional<AxisFeedback> right_wheel;
@@ -33,6 +39,8 @@ struct ChassisFeedback {
     std::optional<AxisFeedback> right_b;
     std::optional<AxisFeedback> right_d;
     std::optional<ImuFeedback> imu;
+    // Synchronized with the input frame. Empty uses the drivetrain estimator.
+    std::optional<WheelGroundForce> wheel_ground_force;
 };
 
 struct GimbalFeedback {
@@ -50,6 +58,8 @@ struct ChassisRequest {
     double turn = 0.0;
     double leg_length_rate = 0.0;
     bool climb_stairs = false;
+    bool fast_spin = false;
+    bool jump = false;
 };
 
 struct GimbalRequest {
@@ -93,6 +103,15 @@ struct GimbalOutput {
     AxisCommand pitch;
 };
 
+struct RecoveryObservation {
+    uint8_t phase = 0;  // Init, TurnOver, YawFront, Swing, DrawBack, Return, Failed.
+    double raw_az_g = 0.0;
+    double phase_elapsed_s = 0.0;
+    double upright_elapsed_s = 0.0;
+    std::array<double, 2> target_leg_angle_rad{};
+    std::array<double, 2> actual_leg_angle_rad{};
+};
+
 struct ChassisObservation {
     int state = 0;
     bool feedback_valid = false;
@@ -108,6 +127,16 @@ struct ChassisObservation {
     bool speed_valid = false;
     double target_speed_m_s = 0.0;
     double estimated_speed_m_s = 0.0;
+    bool support_force_valid = false;
+    std::array<double, 2> raw_support_force_n{};
+    std::array<double, 2> filtered_support_force_n{};
+    double liftoff_elapsed_s = 0.0;
+    double target_position_m = 0.0;
+    double estimated_position_m = 0.0;
+    double unclamped_position_error_m = 0.0;  // Estimated minus target.
+    std::array<double, 2> longitudinal_leg_force_n{};
+    std::optional<RecoveryObservation> recovery{};
+    std::optional<std::uint8_t> jump_phase{};
 };
 
 struct ControlOutput {

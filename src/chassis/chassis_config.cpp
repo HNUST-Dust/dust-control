@@ -4,6 +4,11 @@
 #include <cmath>
 #include <stdexcept>
 namespace dust_control::chassis {
+bool ChassisConfig::IsSupportForceLegLengthTrusted(double length) const {
+    return std::isfinite(length) && length >= liftoff_min_leg_length_m &&
+           (!liftoff_max_leg_length_m || length <= *liftoff_max_leg_length_m);
+}
+
 void ValidateChassisConfig(const ChassisConfig& config) {
     ValidateBodyMotionParameters(config.motion_estimation);
     if (config.forward_acceleration_axis < -1 ||
@@ -83,6 +88,11 @@ void ValidateChassisConfig(const ChassisConfig& config) {
         throw std::runtime_error(
             "Invalid chassis parameter: balance.body_acceleration_limit_mps2");
     }
+    if (!std::isfinite(config.post_climb_leg_length) ||
+        config.post_climb_leg_length <= 0.0) {
+        throw std::invalid_argument(
+            "Invalid chassis parameter: balance.post_climb_leg_length_m");
+    }
     if (!std::isfinite(config.max_turn_wheel_speed) ||
         config.max_turn_wheel_speed <= 0.0) {
         throw std::runtime_error(
@@ -110,15 +120,32 @@ void ValidateChassisConfig(const ChassisConfig& config) {
             "Invalid chassis parameter: "
             "balance.roll_compensation_force_limit_n");
     }
+    if (!std::isfinite(config.single_support_roll_force_limit) ||
+        config.single_support_roll_force_limit < 0.0) {
+        throw std::invalid_argument(
+            "Invalid chassis parameter: balance.single_support_roll_force_limit_n");
+    }
     if (!std::isfinite(config.joint_torque_limit) ||
         config.joint_torque_limit < 0.0) {
         throw std::runtime_error(
             "Invalid chassis parameter: actuator.joint_torque_limit_nm");
     }
+    if (!std::isfinite(config.liftoff_min_leg_length_m) ||
+        config.liftoff_min_leg_length_m <= 0.0 ||
+        (config.liftoff_max_leg_length_m &&
+         (!std::isfinite(*config.liftoff_max_leg_length_m) ||
+          *config.liftoff_max_leg_length_m <= config.liftoff_min_leg_length_m))) {
+        throw std::invalid_argument("Invalid chassis parameters: flight liftoff leg length bounds");
+    }
     if (!std::isfinite(config.tilt_cutoff_deg) ||
         config.tilt_cutoff_deg < 0.0 || config.tilt_cutoff_deg > 180.0) {
         throw std::runtime_error(
             "Invalid chassis parameter: safety.tilt_cutoff_deg");
+    }
+    if (const auto limit = config.flight_return_max_height_difference_m;
+        limit && (!std::isfinite(*limit) || *limit <= 0.0)) {
+        throw std::invalid_argument(
+            "Invalid chassis parameter: flight.return_max_height_difference_m");
     }
     if (!std::isfinite(config.length_ab) || config.length_ab <= 0.0) {
         throw std::runtime_error(
@@ -173,6 +200,10 @@ void ValidateChassisConfig(const ChassisConfig& config) {
         throw std::runtime_error(
             "Invalid chassis parameter: gas_spring.right_spring_force_n");
     }
+    if (!std::isfinite(config.gas_spring_upper_along_ag)) {
+        throw std::runtime_error(
+            "Invalid chassis parameter: gas_spring.spring_upper_along_ag_m");
+    }
     if (!std::isfinite(config.gas_spring_left_upper_offset)) {
         throw std::runtime_error(
             "Invalid chassis parameter: gas_spring.left_spring_upper_offset_m");
@@ -201,6 +232,84 @@ void ValidateChassisConfig(const ChassisConfig& config) {
         config.jump_thrust_torque < 0.0) {
         throw std::runtime_error(
             "Invalid chassis parameter: jump.thrust_torque_nm");
+    }
+    if (!std::isfinite(config.jump_thrust_exit_leg_length) ||
+        config.jump_thrust_exit_leg_length <= 0.0) {
+        throw std::runtime_error(
+            "Invalid chassis parameter: jump.thrust_exit_leg_length_m");
+    }
+    if (!std::isfinite(config.jump_air_retract_leg_length) ||
+        config.jump_air_retract_leg_length <= 0.0 ||
+        config.jump_air_retract_leg_length >= config.jump_thrust_exit_leg_length) {
+        throw std::runtime_error(
+            "Invalid chassis parameter: jump.air_retract_leg_length_m");
+    }
+    if (!std::isfinite(config.jump_thrust_pitch_wheel_feedforward_nm) ||
+        std::abs(config.jump_thrust_pitch_wheel_feedforward_nm) >
+            chassis_config::kWheelTorqueLimit) {
+        throw std::runtime_error("Invalid chassis parameter: jump.thrust_pitch_wheel_feedforward_nm");
+    }
+    if (const auto feedforward = config.jump_stationary_thrust_pitch_wheel_feedforward_nm;
+        feedforward && (!std::isfinite(*feedforward) ||
+                        std::abs(*feedforward) > chassis_config::kWheelTorqueLimit)) {
+        throw std::runtime_error(
+            "Invalid chassis parameter: jump.stationary_thrust_pitch_wheel_feedforward_nm");
+    }
+    if (!std::isfinite(config.jump_air_retract_rate_tracking) ||
+        config.jump_air_retract_rate_tracking < 0.0 ||
+        config.jump_air_retract_rate_tracking > 1.0) {
+        throw std::runtime_error("Invalid chassis parameter: jump.air_retract_rate_tracking");
+    }
+    if (!std::isfinite(config.jump_precompress_speed_retention) ||
+        config.jump_precompress_speed_retention < 0.0 ||
+        config.jump_precompress_speed_retention > 1.0) {
+        throw std::runtime_error("Invalid chassis parameter: jump.precompress_speed_retention");
+    }
+    if (const auto retention = config.jump_precompress_high_speed_retention;
+        retention && (!std::isfinite(*retention) ||
+                      *retention < config.jump_precompress_speed_retention ||
+                      *retention > 1.0)) {
+        throw std::runtime_error("Invalid chassis parameter: jump.precompress_high_speed_retention");
+    }
+    if (!std::isfinite(config.jump_landing_pitch_feedback_scale) ||
+        config.jump_landing_pitch_feedback_scale < 0.0 ||
+        config.jump_landing_pitch_feedback_scale > 1.0) {
+        throw std::runtime_error("Invalid chassis parameter: jump.landing_pitch_feedback_scale");
+    }
+    if (const auto scale = config.jump_stationary_landing_pitch_feedback_scale;
+        scale && (!std::isfinite(*scale) || *scale < 0.0 || *scale > 1.0)) {
+        throw std::runtime_error("Invalid chassis parameter: jump.stationary_landing_pitch_feedback_scale");
+    }
+    if (const auto weight = config.jump_landing_support_weight_fraction;
+        weight && (!std::isfinite(*weight) || *weight <= 0.0 || *weight > 1.0 ||
+                   !config.jump_landing_leg_length)) {
+        throw std::runtime_error("Invalid chassis parameter: jump.landing_support_weight_fraction");
+    }
+    if (const auto weight = config.jump_landing_grounded_support_weight_fraction;
+        weight && (!std::isfinite(*weight) || *weight <= 0.0 || *weight > 1.0 ||
+                   !config.jump_landing_leg_length)) {
+        throw std::runtime_error("Invalid chassis parameter: jump.landing_grounded_support_weight_fraction");
+    }
+    if (!std::isfinite(config.jump_landing_neutral_deceleration_mps2) ||
+        config.jump_landing_neutral_deceleration_mps2 < 0.0) {
+        throw std::runtime_error("Invalid chassis parameter: jump.landing_neutral_deceleration_mps2");
+    }
+    if (!std::isfinite(config.jump_landing_position_ramp_s) ||
+        config.jump_landing_position_ramp_s < 0.0) {
+        throw std::runtime_error("Invalid chassis parameter: jump.landing_position_ramp_s");
+    }
+    if (const auto ramp = config.jump_landing_wheel_ramp_s;
+        ramp && (!std::isfinite(*ramp) || *ramp <= 0.0)) {
+        throw std::runtime_error("Invalid chassis parameter: jump.landing_wheel_ramp_s");
+    }
+    if (const auto force = config.jump_touchdown_support_n;
+        force && (!std::isfinite(*force) || *force <= 0.0)) {
+        throw std::runtime_error("Invalid chassis parameter: jump.touchdown_support_n");
+    }
+    if (const auto length = config.jump_landing_leg_length;
+        length && (!std::isfinite(*length) ||
+                   !config.IsSupportForceLegLengthTrusted(*length))) {
+        throw std::runtime_error("Invalid chassis parameter: jump.landing_leg_length_m");
     }
     if (!std::isfinite(config.leg_length_kp) || config.leg_length_kp < 0.0) {
         throw std::runtime_error(

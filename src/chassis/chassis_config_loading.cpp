@@ -23,7 +23,7 @@ ChassisConfig LoadChassisConfig(const std::string& file) {
          "remote_deadband", "roll_compensation_force_limit_n",
          "roll_compensation_kp_n_per_rad", "theta_bias_deg",
          "turn_acceleration_limit_mps2", "turn_torque_limit_nm"},
-        {"lqr"});
+        {"lqr", "single_support_roll_force_limit_n", "post_climb_leg_length_m"});
     if (root["balance"]["lqr"]) {
         ValidateKeys(root["balance"]["lqr"],
                      {"roll_sign"});
@@ -34,10 +34,26 @@ ChassisConfig LoadChassisConfig(const std::string& file) {
     ValidateKeys(root["gas_spring"],
                  {"left_spring_force_n", "left_spring_upper_offset_m",
                   "right_spring_force_n", "right_spring_upper_offset_m",
-                  "spring_lower_distance_m"});
+                  "spring_lower_distance_m"},
+                 {"spring_upper_along_ag_m"});
     ValidateKeys(root["support_force_estimator"], {"wheel_mass_kg"});
-    ValidateKeys(root["flight"], {"airborne_push_force_n"});
-    ValidateKeys(root["jump"], {"thrust_torque_nm"});
+    ValidateKeys(root["flight"], {"airborne_push_force_n"},
+                 {"liftoff_min_leg_length_m", "liftoff_max_leg_length_m",
+                  "single_support_roll_enabled", "return_max_height_difference_m",
+                  "roll_use_joint_torque_limit", "step_down_leg_coordination_enabled",
+                  "return_requires_stable_landing"});
+    ValidateKeys(root["jump"], {"thrust_torque_nm"},
+                 {"thrust_exit_leg_length_m", "air_retract_leg_length_m", "landing_leg_length_m",
+                  "air_retract_rate_tracking",
+                  "thrust_pitch_wheel_feedforward_nm",
+                  "stationary_thrust_pitch_wheel_feedforward_nm",
+                  "precompress_speed_retention", "precompress_high_speed_retention",
+                  "landing_pitch_feedback_scale",
+                  "stationary_landing_pitch_feedback_scale",
+                  "landing_support_weight_fraction", "landing_grounded_support_weight_fraction",
+                  "touchdown_support_n", "landing_wheel_ramp_s",
+                  "latch_position_at_takeoff", "landing_position_ramp_s",
+                  "landing_neutral_deceleration_mps2"});
     ValidateKeys(root["vmc"],
                  {"force_limit_n", "integral_force_limit_n", "leg_length_kd",
                   "leg_length_ki", "leg_length_kp"});
@@ -51,16 +67,42 @@ ChassisConfig LoadChassisConfig(const std::string& file) {
         throw std::runtime_error("Unsupported chassis schema version");
     }
     ChassisConfig config;
+    const auto flight = root["flight"];
+    if (const auto difference = flight["return_max_height_difference_m"]) {
+        config.flight_return_max_height_difference_m = difference.as<double>();
+    }
+    if (const auto stable = flight["return_requires_stable_landing"]) {
+        config.flight_return_requires_stable_landing = stable.as<bool>();
+    }
+    if (const auto enabled = flight["single_support_roll_enabled"]) {
+        config.flight_single_support_roll_enabled = enabled.as<bool>();
+    }
+    if (const auto enabled = flight["roll_use_joint_torque_limit"]) {
+        config.flight_roll_use_joint_torque_limit = enabled.as<bool>();
+    }
+    if (const auto enabled = flight["step_down_leg_coordination_enabled"]) {
+        config.flight_step_down_leg_coordination_enabled = enabled.as<bool>();
+    }
+    if (const auto minimum = flight["liftoff_min_leg_length_m"]) {
+        config.liftoff_min_leg_length_m = minimum.as<double>();
+    }
+    if (const auto maximum = flight["liftoff_max_leg_length_m"]) {
+        config.liftoff_max_leg_length_m = maximum.as<double>();
+    }
     if (const auto node = root["motion_estimation"]) {
         ValidateKeys(
             node, {},
             {"forward_acceleration_axis", "forward_acceleration_sign",
+             "forward_acceleration_fusion_enabled",
              "acceleration_max_yaw_rate_rad_s", "acceleration_process_noise",
              "bias_random_walk_psd", "wheel_speed_variance",
              "acceleration_variance", "contact"});
         if (node["forward_acceleration_axis"]) {
             config.forward_acceleration_axis =
                 node["forward_acceleration_axis"].as<int>();
+        }
+        if (const auto enabled = node["forward_acceleration_fusion_enabled"]) {
+            config.forward_acceleration_fusion_enabled = enabled.as<bool>();
         }
         const auto read = [](const YAML::Node& mapping, const char* key,
                              double& target) {
@@ -108,6 +150,9 @@ ChassisConfig LoadChassisConfig(const std::string& file) {
         root["balance"]["min_leg_length_m"].as<double>();
     config.max_commanded_leg_length =
         root["balance"]["max_leg_length_m"].as<double>();
+    if (const auto length = root["balance"]["post_climb_leg_length_m"]) {
+        config.post_climb_leg_length = length.as<double>();
+    }
     config.max_body_speed = root["balance"]["max_body_speed_mps"].as<double>();
     config.body_acceleration_limit =
         root["balance"]["body_acceleration_limit_mps2"].as<double>();
@@ -121,6 +166,9 @@ ChassisConfig LoadChassisConfig(const std::string& file) {
         root["balance"]["roll_compensation_kp_n_per_rad"].as<double>();
     config.roll_compensation_force_limit =
         root["balance"]["roll_compensation_force_limit_n"].as<double>();
+    if (const auto limit = root["balance"]["single_support_roll_force_limit_n"]) {
+        config.single_support_roll_force_limit = limit.as<double>();
+    }
     config.joint_torque_limit =
         root["actuator"]["joint_torque_limit_nm"].as<double>();
     config.tilt_cutoff_deg = root["safety"]["tilt_cutoff_deg"].as<double>();
@@ -140,6 +188,12 @@ ChassisConfig LoadChassisConfig(const std::string& file) {
         root["gas_spring"]["left_spring_force_n"].as<double>();
     config.gas_spring_right_force =
         root["gas_spring"]["right_spring_force_n"].as<double>();
+    // 旧配置把上铰点约束在过 A 的法线上，保留其几何。
+    if (const auto upper_along_ag = root["gas_spring"]["spring_upper_along_ag_m"]) {
+        config.gas_spring_upper_along_ag = upper_along_ag.as<double>();
+    } else {
+        config.gas_spring_upper_along_ag = 0.0;
+    }
     config.gas_spring_left_upper_offset =
         root["gas_spring"]["left_spring_upper_offset_m"].as<double>();
     config.gas_spring_right_upper_offset =
@@ -151,6 +205,57 @@ ChassisConfig LoadChassisConfig(const std::string& file) {
     config.flight_airborne_push_force =
         root["flight"]["airborne_push_force_n"].as<double>();
     config.jump_thrust_torque = root["jump"]["thrust_torque_nm"].as<double>();
+    if (const auto exit_length = root["jump"]["thrust_exit_leg_length_m"]) {
+        config.jump_thrust_exit_leg_length = exit_length.as<double>();
+    }
+    if (const auto retract_length = root["jump"]["air_retract_leg_length_m"]) {
+        config.jump_air_retract_leg_length = retract_length.as<double>();
+    }
+    if (const auto landing_length = root["jump"]["landing_leg_length_m"]) {
+        config.jump_landing_leg_length = landing_length.as<double>();
+    }
+    if (const auto feedforward = root["jump"]["thrust_pitch_wheel_feedforward_nm"]) {
+        config.jump_thrust_pitch_wheel_feedforward_nm = feedforward.as<double>();
+    }
+    if (const auto feedforward = root["jump"]["stationary_thrust_pitch_wheel_feedforward_nm"]) {
+        config.jump_stationary_thrust_pitch_wheel_feedforward_nm = feedforward.as<double>();
+    }
+    if (const auto tracking = root["jump"]["air_retract_rate_tracking"]) {
+        config.jump_air_retract_rate_tracking = tracking.as<double>();
+    }
+    if (const auto retention = root["jump"]["precompress_speed_retention"]) {
+        config.jump_precompress_speed_retention = retention.as<double>();
+    }
+    if (const auto retention = root["jump"]["precompress_high_speed_retention"]) {
+        config.jump_precompress_high_speed_retention = retention.as<double>();
+    }
+    if (const auto scale = root["jump"]["landing_pitch_feedback_scale"]) {
+        config.jump_landing_pitch_feedback_scale = scale.as<double>();
+    }
+    if (const auto scale = root["jump"]["stationary_landing_pitch_feedback_scale"]) {
+        config.jump_stationary_landing_pitch_feedback_scale = scale.as<double>();
+    }
+    if (const auto support = root["jump"]["landing_support_weight_fraction"]) {
+        config.jump_landing_support_weight_fraction = support.as<double>();
+    }
+    if (const auto support = root["jump"]["landing_grounded_support_weight_fraction"]) {
+        config.jump_landing_grounded_support_weight_fraction = support.as<double>();
+    }
+    if (const auto latch = root["jump"]["latch_position_at_takeoff"]) {
+        config.jump_latch_position_at_takeoff = latch.as<bool>();
+    }
+    if (const auto deceleration = root["jump"]["landing_neutral_deceleration_mps2"]) {
+        config.jump_landing_neutral_deceleration_mps2 = deceleration.as<double>();
+    }
+    if (const auto ramp = root["jump"]["landing_position_ramp_s"]) {
+        config.jump_landing_position_ramp_s = ramp.as<double>();
+    }
+    if (const auto ramp = root["jump"]["landing_wheel_ramp_s"]) {
+        config.jump_landing_wheel_ramp_s = ramp.as<double>();
+    }
+    if (const auto support = root["jump"]["touchdown_support_n"]) {
+        config.jump_touchdown_support_n = support.as<double>();
+    }
     config.leg_length_kp = root["vmc"]["leg_length_kp"].as<double>();
     config.leg_length_ki = root["vmc"]["leg_length_ki"].as<double>();
     config.leg_length_kd = root["vmc"]["leg_length_kd"].as<double>();

@@ -20,16 +20,17 @@ class Sequence {
         sources.imu.valid = true;
         sources.imu.accel_g[2] = sources.imu.vertical_accel_g = 1;
     }
-    void SetPose(double length) {
+    void SetPose(double length, double angle = 0.0) {
         for (bool right : {false, true}) {
             const auto& hardware = config_.leg_hardware(right);
+            const double raw_angle = hardware.leg_angle_offset + hardware.leg_coordinate_sign * angle;
             bool solved = false;
             double d = 0, b = 0;
             for (int seed_d = -3; seed_d <= 3 && !solved; ++seed_d) {
                 for (int seed_b = -3; seed_b <= 3 && !solved; ++seed_b) {
                     solved = chassis::InverseKinematics(
-                        length * std::sin(hardware.leg_angle_offset),
-                        -length * std::cos(hardware.leg_angle_offset),
+                        length * std::sin(raw_angle),
+                        -length * std::cos(raw_angle),
                         hardware.kinematic_branch, seed_d, seed_b, d, b,
                         config_);
                 }
@@ -79,15 +80,27 @@ class Sequence {
         }
         Tick();
         assert(state() == State::kRecovery);
+        assert(controller_.recovery_controller().phase() == chassis::RecoveryPhase::kSwing);
+        SetPose(0.31, 1.45);
+        for (unsigned i = 0; i < 50; ++i) {
+            Tick();
+            assert(state() == State::kRecovery);
+        }
+        assert(controller_.recovery_controller().phase() == chassis::RecoveryPhase::kDrawBack);
+        SetPose(0.15);
         for (unsigned i = 0; i < 49; ++i) {
             Tick();
             assert(state() == State::kRecovery);
         }
         const auto finished = Tick();
-        // 完成周期仍处于回正；下一周期才转换为平衡。
-        assert(state() == State::kRecovery && !finished.joint_control_active);
+        // 回正保留最后一拍关节控制，下一周期由平衡接管。
+        assert(state() == State::kRecovery && finished.joint_control_active);
+        assert(recovery_phase() == chassis::RecoveryPhase::kReturn);
         Tick();
         assert(state() == State::kBalance);
+    }
+    chassis::RecoveryPhase recovery_phase() const {
+        return controller_.recovery_controller().phase();
     }
     State state() const {
         return controller_.state();
@@ -197,9 +210,17 @@ void RecoveryFailure(bool trace) {
         sequence.Tick();
     }
     sequence.sources.imu.vertical_accel_g = 0;
-    const auto failed = sequence.Tick();
-    assert(sequence.state() == State::kRecovery &&
-           !failed.joint_control_active);
+    bool failed = false;
+    for (unsigned i = 0; i < 250; ++i) {
+        const auto output = sequence.Tick();
+        assert(sequence.state() == State::kRecovery);
+        if (sequence.recovery_phase() == chassis::RecoveryPhase::kFailed) {
+            assert(!output.joint_control_active);
+            failed = true;
+            break;
+        }
+    }
+    assert(failed);
     sequence.Tick();
     assert(sequence.state() == State::kActionFault);
 }

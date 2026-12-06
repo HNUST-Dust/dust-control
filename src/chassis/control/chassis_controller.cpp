@@ -7,10 +7,15 @@
 
 namespace dust_control::chassis {
 using namespace chassis_config;
+namespace {
+constexpr double kAirbornePositionErrorLimitM = 0.8;
+}  // namespace
+
 ChassisController::ChassisController(InputDeadlines deadlines,
                                      double wheel_torque_limit,
                                      ChassisConfig config)
-    : recovery_controller_(config),
+    : latch_jump_position_at_takeoff_(config.jump_latch_position_at_takeoff),
+      recovery_controller_(config),
       climb_stairs_controller_(config),
       balance_controller_(wheel_torque_limit, config),
       input_reader_(deadlines, config),
@@ -33,12 +38,28 @@ ChassisControlOutput ChassisController::Tick(
     input_reader_.Read(sources, input, now_us, dt,
                        output_policy_.arm_complete());
     input.requested_enable = input.requested_enable && operator_permission;
-    const auto support = support_force_estimator_.Update(input);
+    auto support = support_force_estimator_.Update(input);
+    if (const auto& measured = sources.wheel_ground_force_n;
+        measured && input.feedback_valid) {
+        support.valid = true;
+        support.raw_force_n = support.filtered_force_n = {(*measured)[0], (*measured)[1]};
+    }
     input.support_force_valid = support.valid;
     input.measured_support_force_n = support.filtered_force_n;
+    balance_controller_.UpdateImpactProtection(
+        input, state_machine_.state() == ChassisControlState::kBalance);
     state_machine_.SetFlightDetected(flight_controller_.UpdateLiftoffDetection(
         input, support,
         state_machine_.state() == ChassisControlState::kBalance));
+    if (observed_input) {
+        input.raw_support_force_n = support.raw_force_n;
+        input.longitudinal_leg_force_n = support.longitudinal_leg_force_n;
+        input.liftoff_elapsed_s = flight_controller_.liftoff_elapsed_s();
+    }
+    if (state_machine_.state() == ChassisControlState::kFlight &&
+        flight_controller_.CanReturnToBalance(input)) {
+        state_machine_.MarkFlightCompleted();
+    }
     UpdateControlState(input);
     ChassisControlOutput output{};
     // 动作的完成/失败在本周期反馈，下一周期 Update 才切换状态。
@@ -85,6 +106,7 @@ void ChassisController::UpdateControlState(const ChassisCycleInput& input) {
             break;
         case ChassisControlState::kWaitingFeedback:
             balance_controller_.Reset();
+            flight_controller_.Reset();
             break;
         case ChassisControlState::kRecovery:
             balance_controller_.Reset();
@@ -95,10 +117,15 @@ void ChassisController::UpdateControlState(const ChassisCycleInput& input) {
                 transition.from == ChassisControlState::kClimbStairs ||
                 transition.from == ChassisControlState::kFlight ||
                 transition.from == ChassisControlState::kJump) {
-                balance_controller_.SynchronizeReferences(
-                    input, transition.from == ChassisControlState::kClimbStairs
-                               ? climb_position_error_
-                               : 0.0);
+                if (transition.from == ChassisControlState::kRecovery) {
+                    balance_controller_.ResumeAfterRecovery(input);
+                } else if (transition.from == ChassisControlState::kClimbStairs) {
+                    balance_controller_.ResumeAfterClimb(input, action_position_error_);
+                } else if (transition.from == ChassisControlState::kJump) {
+                    balance_controller_.ResumeAfterJump(input, action_position_error_);
+                } else {
+                    balance_controller_.ResumeAfterAction(input, action_position_error_, true);
+                }
                 recovery_controller_.Reset();
                 climb_stairs_controller_.Reset();
                 flight_controller_.Reset();
@@ -106,14 +133,20 @@ void ChassisController::UpdateControlState(const ChassisCycleInput& input) {
             }
             break;
         case ChassisControlState::kFlight:
-            flight_controller_.Reset();
+            action_position_error_ = std::clamp(
+                balance_controller_.PositionReferenceError(),
+                -kAirbornePositionErrorLimitM, kAirbornePositionErrorLimitM);
+            // Preserve the supporting side observed during Balance.
             break;
         case ChassisControlState::kJump:
-            balance_controller_.SynchronizeReferences(input);
+            action_position_error_ = std::clamp(
+                balance_controller_.PositionReferenceError(),
+                -kAirbornePositionErrorLimitM, kAirbornePositionErrorLimitM);
+            balance_controller_.BeginJumpPrecompression(input);
             jump_controller_.Reset();
             break;
         case ChassisControlState::kClimbStairs:
-            climb_position_error_ = std::clamp(
+            action_position_error_ = std::clamp(
                 balance_controller_.PositionReferenceError(),
                 -kClimbPositionErrorLimitM, kClimbPositionErrorLimitM);
             climb_stairs_controller_.Reset();
@@ -147,14 +180,11 @@ void ChassisController::ComputeControlOutput(const ChassisCycleInput& input,
             balance_controller_.Update(input, output);
             return;
         case ChassisControlState::kFlight: {
-            const auto flight = flight_controller_.Update(input);
+            const auto flight = flight_controller_.Update(input, true);
             output = flight.control;
             balance_controller_.UpdateMotionEstimation(input, output, false);
-            output.joint_control_active = !flight.failed && !flight.finished;
             if (flight.failed) {
                 state_machine_.MarkFlightFailed();
-            } else if (flight.finished) {
-                state_machine_.MarkFlightCompleted();
             }
             return;
         }
@@ -172,7 +202,13 @@ void ChassisController::ComputeControlOutput(const ChassisCycleInput& input,
                                            false);
             } else {
                 balance_controller_.UpdateMotionEstimation(
-                    input, output, jump_phase == JumpPhase::kThrust);
+                    input, output, jump_phase == JumpPhase::kThrust, jump.landing_wheel_weights);
+                if (latch_jump_position_at_takeoff_ && jump_phase == JumpPhase::kThrust &&
+                    jump.phase == JumpPhase::kAirRetract) {
+                    action_position_error_ = std::clamp(
+                        balance_controller_.PositionReferenceError(),
+                        -kAirbornePositionErrorLimitM, kAirbornePositionErrorLimitM);
+                }
             }
             output.joint_control_active = !jump.failed && !jump.finished;
             if (jump.failed) {

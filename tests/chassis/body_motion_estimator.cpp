@@ -73,7 +73,28 @@ void AirborneAndLanding() {
     assert(estimator.diagnostics().wheels[0].status ==
            c::WheelSpeedStatus::kTrusted);
 }
-void FixedFusionWithLargeResiduals() {
+void LandingWheelObservationUsesOnlyRestoredWheels() {
+    c::BodyMotionEstimator estimator;
+    auto input = Grounded();
+    input.center_speed_mps = {1.0, -3.0};
+    input.landing_wheel_weights = std::array{0.5, 0.0};
+
+    assert(estimator.Update(input).speed > 0.0);
+    assert(estimator.diagnostics().fused_wheel_speed_mps == 1.0);
+    assert(estimator.diagnostics().wheel_speed_variance == 40.0);
+
+    input.yaw_valid = false;
+    estimator.Update(input);
+    assert(!estimator.diagnostics().wheel_speed_used);
+
+    input.yaw_valid = true;
+    input.center_speed_mps = {0.5, 1.5};
+    input.landing_wheel_weights = std::array{1.0, 1.0};
+    estimator.Update(input);
+    assert(estimator.diagnostics().fused_wheel_speed_mps == 1.0);
+    assert(estimator.diagnostics().wheel_speed_variance == 10.0);
+}
+void BoundedWheelObservation() {
     c::BodyMotionEstimator estimator;
     auto input = Grounded();
     input.acceleration_valid = false;
@@ -86,14 +107,20 @@ void FixedFusionWithLargeResiduals() {
     assert(diagnostics.wheels[0].confidence == 1.);
     assert(diagnostics.wheels[1].confidence == 1.);
     assert(!diagnostics.wheels[0].prediction_gate_active);
-    // A larger innovation must change the estimate, not gate the observation.
-    input.center_speed_mps = {40., 40.};
-    const double previous = estimator.Update(input).speed;
-    assert(previous > 0.);
-    assert(estimator.diagnostics().wheel_speed_variance == 10.);
-    assert(estimator.diagnostics().wheels[0].status ==
-           c::WheelSpeedStatus::kTrusted);
-    assert(estimator.diagnostics().wheels[0].evidence == 0);
+    auto prediction_only = estimator;
+    for (double speed : {40., -40.}) {
+        input.center_speed_mps = {speed, speed};
+        auto without_wheels = input;
+        without_wheels.wheel_valid = {false, false};
+        assert(estimator.Update(input).speed ==
+               prediction_only.Update(without_wheels).speed);
+        assert(!estimator.diagnostics().wheel_speed_used);
+        for (const auto& wheel : estimator.diagnostics().wheels) {
+            assert(wheel.status == c::WheelSpeedStatus::kRejected);
+            assert(wheel.evidence & c::kHardRejection);
+            assert(wheel.contact);
+        }
+    }
     // Loss of EITHER support invalidates the averaged rolling observation.
     input.support_fraction = {0., .5};
     for (int k = 0; k < 10; ++k) {
@@ -101,6 +128,7 @@ void FixedFusionWithLargeResiduals() {
     }
     assert(!estimator.diagnostics().wheel_speed_used);
     input.support_fraction = {.5, .5};
+    input.center_speed_mps = {1.6, 1.6};
     estimator.Update(input);
     assert(estimator.diagnostics().wheel_speed_used);
     assert(estimator.diagnostics().wheel_speed_variance == 10.);
@@ -109,6 +137,25 @@ void FixedFusionWithLargeResiduals() {
     estimator.Update(input);
     assert(estimator.diagnostics().wheel_speed_used);
     assert(estimator.diagnostics().wheel_speed_variance == 10.);
+}
+void UnobservedAccelerationDecays() {
+    c::BodyMotionEstimator estimator;
+    auto input = Grounded();
+    input.wheel_valid = {false, false};
+    input.forward_acceleration_mps2 = 2.;
+    for (int k = 0; k < 100; ++k) {
+        estimator.Update(input);
+    }
+    const auto before = estimator.state();
+    assert(before.acceleration > 0.5);
+    input.acceleration_valid = false;
+    input.decay_unobserved_acceleration = true;
+    for (int k = 0; k < 1000; ++k) {
+        estimator.Update(input);
+    }
+    assert(std::abs(estimator.state().acceleration) < 1e-6);
+    assert(std::abs(estimator.state().speed - before.speed -
+                    0.05 * before.acceleration) < 1e-6);
 }
 void NoImuAndInvalidInputs() {
     c::BodyMotionEstimator estimator;
@@ -260,7 +307,9 @@ int main() {
     Eigen::internal::set_is_malloc_allowed(false);
     BiasAndAcceleration();
     AirborneAndLanding();
-    FixedFusionWithLargeResiduals();
+    LandingWheelObservationUsesOnlyRestoredWheels();
+    BoundedWheelObservation();
+    UnobservedAccelerationDecays();
     NoImuAndInvalidInputs();
     DuplicateImuDoesNotCorrectTwice();
     ContactHysteresisAndYawCompensation();

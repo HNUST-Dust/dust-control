@@ -15,8 +15,19 @@ constexpr double kRecoveryUprightAccelThresholdG = 0.4;
 constexpr double kRecoveryMaximumLegLength = 0.33;
 constexpr double kRecoveryMinimumLegLength = 0.15;
 constexpr double kRecoverySwingTheta = 1.45;
-constexpr double kRecoveryTurnoverSweepRateDeg = 180.0;
-constexpr double kRecoverySwingAngleRateDeg = 180.0;
+constexpr double kRecoveryTurnoverAlignmentRateDeg = 180.0;
+constexpr double kRecoveryTurnoverSweepRateDeg = 787.5;
+constexpr double kRecoveryTurnoverApproachRateDeg = 145.0;
+constexpr double kRecoveryTurnoverSlowProjection = -0.10;
+constexpr double kRecoveryTurnoverHoldProjection = 0.68;
+constexpr double kRecoveryTurnoverUprightProjection = 0.84;
+constexpr double kRecoveryTurnoverResumeProjection = 0.45;
+constexpr double kRecoveryTurnoverSettleRateDeg = 150.0;
+constexpr double kRecoveryTurnoverAlignmentDeg = 5.0;
+constexpr double kRecoveryTurnoverTrackingDeg = 10.0;
+constexpr double kRecoverySwingAngleRateDeg = 822.5;
+constexpr double kRecoverySwingFinishRateDeg = 180.0;
+constexpr double kRecoverySwingFinishArcDeg = 25.0;
 constexpr double kRecoveryDrawbackAngleRateDeg = 200.0;
 constexpr double kRecoveryExtendLegRate = 1.2;
 constexpr double kRecoveryEscapeLegRate = 1.8;
@@ -24,7 +35,9 @@ constexpr double kRecoveryDrawbackLegRate = 1.2;
 constexpr double kRecoveryTurnoverStuckSpeedDeg = 35.0;
 constexpr double kRecoverySwingStuckSpeedDeg = 15.0;
 constexpr uint32_t kRecoveryStuckTimeoutMs = 600;
-constexpr uint32_t kRecoveryUprightHoldMs = 20;
+constexpr uint32_t kRecoveryInitAccelTimeoutMs = 250;
+constexpr uint32_t kRecoveryUprightHoldMs = 50;
+constexpr uint32_t kRecoveryTurnoverSettleHoldMs = 25;
 constexpr uint32_t kRecoveryReadyHoldMs = 50;
 constexpr uint32_t kRecoveryTurnoverTimeoutMs = 4000;
 constexpr uint32_t kRecoverySwingTimeoutMs = 2500;
@@ -47,6 +60,20 @@ double MoveTowardAngle(double current, double target, double maximum_delta) {
     return std::remainder(
         current + std::clamp(error, -maximum_delta, maximum_delta), kTwoPi);
 }
+double MoveSwingAboveBody(double current, double target, double dt) {
+    // Leg angle zero points down. Lift both angles onto the interval that
+    // crosses the upward direction at pi instead of wrapping through zero.
+    auto above_body_arc = [](double angle) {
+        const double wrapped = std::fmod(angle, kTwoPi);
+        return wrapped < 0.0 ? wrapped + kTwoPi : wrapped;
+    };
+    current = above_body_arc(current);
+    target = above_body_arc(target);
+    const double blend = std::clamp(std::abs(target - current) /
+        (kRecoverySwingFinishArcDeg * kDegToRad), 0.0, 1.0);
+    const double rate = std::lerp(kRecoverySwingFinishRateDeg, kRecoverySwingAngleRateDeg, blend);
+    return std::remainder(MoveToward(current, target, rate * kDegToRad * dt), kTwoPi);
+}
 }  // namespace
 
 namespace dust_control::chassis {
@@ -54,11 +81,13 @@ namespace dust_control::chassis {
 void RecoveryController::Reset() {
     phase_ = RecoveryPhase::kInit;
     phase_elapsed_s_ = ready_elapsed_s_ = upright_elapsed_s_ = 0.0;
-    turnover_stuck_elapsed_s_ = turnover_progress_ = 0.0;
+    turnover_settled_elapsed_s_ = 0.0;
+    turnover_stuck_elapsed_s_ = turnover_angle_ = 0.0;
+    turnover_aligned_ = false;
+    turnover_upright_hold_ = false;
     turnover_direction_ = 1;
     turnover_reversals_ = 0U;
     reference_initialized_ = false;
-    phase_start_angle_ = {};
     leg_length_reference_ = {};
     leg_angle_reference_ = {};
     swing_stuck_elapsed_s_ = {};
@@ -72,9 +101,16 @@ void RecoveryController::EnterPhase(RecoveryPhase phase,
                                     const ChassisCycleInput &input) {
     phase_ = phase;
     phase_elapsed_s_ = ready_elapsed_s_ = 0.0;
-    for (Side side : {Side::kLeft, Side::kRight}) {
-        phase_start_angle_.Get(side) = input.leg.Get(side).angle;
+    if (phase == RecoveryPhase::kTurnOver) {
+        ResetTurnoverAlignment(input);
     }
+}
+
+void RecoveryController::ResetTurnoverAlignment(const ChassisCycleInput &input) {
+    const double left = input.leg.left.angle;
+    const double difference = std::remainder(input.leg.right.angle - left, kTwoPi);
+    turnover_angle_ = std::remainder(left + 0.5 * difference, kTwoPi);
+    turnover_aligned_ = false;
 }
 
 RecoveryControllerOutput RecoveryController::Update(
@@ -94,9 +130,11 @@ RecoveryControllerOutput RecoveryController::Update(
     const bool targets_valid = UpdateJointTargets(input);
     RecoveryControllerOutput output = {};
     output.phase = phase_;
-    output.control.joint_control_active = targets_valid &&
-                                          phase_ != RecoveryPhase::kFailed &&
-                                          phase_ != RecoveryPhase::kReturn;
+    // Balance takes ownership on the next tick. Keep this tick's valid
+    // Recovery torque active while reporting completion.
+    output.control.joint_control_active =
+        targets_valid && phase_ != RecoveryPhase::kInit &&
+        phase_ != RecoveryPhase::kFailed;
     output.request_gimbal_disable = phase_ != RecoveryPhase::kReturn;
     if (targets_valid) {
         for (Side side : {Side::kLeft, Side::kRight}) {
@@ -120,16 +158,21 @@ void RecoveryController::UpdatePhase(const ChassisCycleInput &input,
                                      double dt) {
     switch (phase_) {
         case RecoveryPhase::kInit: {
-            // 正值表示重力沿配置的机体直立方向。
-            const double upright_accel_g =
-                kRecoveryUprightAccelSign * input.imu.vertical_accel_g;
-            if (!std::isfinite(input.imu.vertical_accel_g) ||
-                std::abs(input.imu.vertical_accel_g) < 0.05) {
+            const double accel_g = input.imu.vertical_accel_g;
+            const double upright_projection = std::cos(input.pitch) * std::cos(input.roll);
+            if (!std::isfinite(accel_g) || !std::isfinite(upright_projection)) {
                 EnterPhase(RecoveryPhase::kFailed, input);
-            } else if (upright_accel_g > kRecoveryUprightAccelThresholdG) {
-                // 已经直立时只收腿并对齐；此时进入 Swing 会把普通使能
-                // 变成不必要的翻身动作。
-                EnterPhase(RecoveryPhase::kDrawBack, input);
+            } else if (std::abs(accel_g) < 0.05) {
+                // 重使能时气弹簧可能造成瞬时卸载，下一拍重新锁存腿姿态。
+                reference_initialized_ = false;
+                if (phase_elapsed_s_ >= kRecoveryInitAccelTimeoutMs * 0.001) {
+                    EnterPhase(RecoveryPhase::kFailed, input);
+                }
+            } else if (upright_projection >= kRecoveryTurnoverHoldProjection) {
+                // 车体已直立时跳过翻身，仍执行完整的预摆和收腿。
+                EnterPhase(gimbal.available ? RecoveryPhase::kYawFront
+                                            : RecoveryPhase::kSwing,
+                           input);
             } else {
                 EnterPhase(RecoveryPhase::kTurnOver, input);
             }
@@ -162,26 +205,60 @@ void RecoveryController::UpdateTurnOver(const ChassisCycleInput &input,
     using namespace chassis_config;
     const double upright_accel_g =
         kRecoveryUprightAccelSign * input.imu.vertical_accel_g;
-    const bool upright_detected =
-        upright_accel_g > kRecoveryUprightAccelThresholdG;
-    for (Side side : {Side::kLeft, Side::kRight}) {
-        leg_length_reference_.Get(side) =
-            MoveToward(leg_length_reference_.Get(side),
-                       kRecoveryMaximumLegLength, kRecoveryExtendLegRate * dt);
+    const double upright_projection = std::cos(input.pitch) * std::cos(input.roll);
+    const double body_rate = std::hypot(input.pitch_rate, input.roll_rate);
+    const double settle_rate = kRecoveryTurnoverSettleRateDeg * kDegToRad;
+    const bool near_upright = upright_projection >= kRecoveryTurnoverHoldProjection;
+    const bool upright_orientation = upright_projection >= kRecoveryTurnoverUprightProjection;
+    const bool upright_accel = upright_accel_g > kRecoveryUprightAccelThresholdG;
+    const bool upright_detected = upright_orientation && upright_accel;
+    if (turnover_upright_hold_ && upright_projection < kRecoveryTurnoverResumeProjection) {
+        turnover_upright_hold_ = false;
+        ResetTurnoverAlignment(input);
     }
-    // 检测到直立后立即冻结摆动命令。短确认窗口用于排除单样本冲击尖峰，
-    // 避免像原先保持 100 ms 那样额外摆动 18 度。
-    if (!upright_detected) {
-        turnover_progress_ += turnover_direction_ *
-                              kRecoveryTurnoverSweepRateDeg * kDegToRad * dt;
+    if (!turnover_upright_hold_ && near_upright && (upright_accel || body_rate > settle_rate)) {
+        // Stop advancing the references, retaining the existing leg support.
+        turnover_upright_hold_ = true;
     }
-    for (Side side : {Side::kLeft, Side::kRight}) {
-        leg_angle_reference_.Get(side) =
-            phase_start_angle_.Get(side) + turnover_progress_;
+    if (!turnover_upright_hold_) {
+        for (Side side : {Side::kLeft, Side::kRight}) {
+            double &reference = leg_length_reference_.Get(side);
+            reference = MoveToward(reference, kRecoveryMaximumLegLength,
+                                   kRecoveryExtendLegRate * dt);
+        }
+        const auto angle_error = [this](double angle) {
+            return std::abs(std::remainder(turnover_angle_ - angle, kTwoPi));
+        };
+        if (!turnover_aligned_) {
+            const double step = kRecoveryTurnoverAlignmentRateDeg * kDegToRad * dt;
+            for (Side side : {Side::kLeft, Side::kRight}) {
+                double &reference = leg_angle_reference_.Get(side);
+                reference = MoveTowardAngle(reference, turnover_angle_, step);
+            }
+            turnover_aligned_ =
+                angle_error(leg_angle_reference_.left) < 1e-9 &&
+                angle_error(leg_angle_reference_.right) < 1e-9 &&
+                std::abs(std::remainder(input.leg.left.angle - input.leg.right.angle,
+                                        kTwoPi)) <= kRecoveryTurnoverAlignmentDeg * kDegToRad &&
+                angle_error(input.leg.left.angle) <= kRecoveryTurnoverAlignmentDeg * kDegToRad &&
+                angle_error(input.leg.right.angle) <= kRecoveryTurnoverAlignmentDeg * kDegToRad;
+        } else {
+            const double approach = std::clamp((upright_projection - kRecoveryTurnoverSlowProjection) /
+                (kRecoveryTurnoverHoldProjection - kRecoveryTurnoverSlowProjection), 0.0, 1.0);
+            const double rate = std::lerp(kRecoveryTurnoverSweepRateDeg,
+                                          kRecoveryTurnoverApproachRateDeg, approach);
+            // 任一侧跟不上时保持共同目标，避免领先侧继续拉大角差。
+            if (angle_error(input.leg.left.angle) <= kRecoveryTurnoverTrackingDeg * kDegToRad &&
+                angle_error(input.leg.right.angle) <= kRecoveryTurnoverTrackingDeg * kDegToRad) {
+                turnover_angle_ = std::remainder(turnover_angle_ + turnover_direction_ * rate *
+                                                 kDegToRad * dt, kTwoPi);
+            }
+            leg_angle_reference_ = {turnover_angle_, turnover_angle_};
+        }
     }
     const bool legs_extended =
         input.leg.left.length > 0.30 && input.leg.right.length > 0.30;
-    const bool stopped = !upright_detected && legs_extended &&
+    const bool stopped = !turnover_upright_hold_ && legs_extended &&
                          (std::abs(input.leg.left.angle_rate) <
                               kRecoveryTurnoverStuckSpeedDeg * kDegToRad ||
                           std::abs(input.leg.right.angle_rate) <
@@ -190,22 +267,20 @@ void RecoveryController::UpdateTurnOver(const ChassisCycleInput &input,
     if (turnover_stuck_elapsed_s_ >=
         static_cast<double>(kRecoveryStuckTimeoutMs) * 0.001) {
         turnover_stuck_elapsed_s_ = 0.0;
-        turnover_progress_ = 0.0;
         turnover_direction_ = -turnover_direction_;
-        for (Side side : {Side::kLeft, Side::kRight}) {
-            phase_start_angle_.Get(side) = input.leg.Get(side).angle;
-        }
+        ResetTurnoverAlignment(input);
         if (++turnover_reversals_ > kRecoveryMaximumTurnoverReversals) {
             EnterPhase(RecoveryPhase::kFailed, input);
         }
     }
-    upright_elapsed_s_ =
-        upright_detected ? upright_elapsed_s_ + dt : upright_elapsed_s_ * 0.5;
-    if (upright_elapsed_s_ >=
-        static_cast<double>(kRecoveryUprightHoldMs) * 0.001) {
-        // 无云台时没有额外的朝向约束，立即收腿也能抑制残余翻转运动。
+    upright_elapsed_s_ = upright_detected ? upright_elapsed_s_ + dt : upright_elapsed_s_ * 0.5;
+    turnover_settled_elapsed_s_ = upright_orientation && body_rate <= settle_rate
+        ? turnover_settled_elapsed_s_ + dt : 0.0;
+    if (upright_detected && upright_elapsed_s_ >= kRecoveryUprightHoldMs * 0.001 &&
+        turnover_settled_elapsed_s_ >= kRecoveryTurnoverSettleHoldMs * 0.001) {
+        // 无云台时跳过云台对齐，仍需先摆腿到起立预备姿态。
         EnterPhase(gimbal.available ? RecoveryPhase::kYawFront
-                                    : RecoveryPhase::kDrawBack,
+                                    : RecoveryPhase::kSwing,
                    input);
     } else if (phase_elapsed_s_ >=
                static_cast<double>(kRecoveryTurnoverTimeoutMs) * 0.001) {
@@ -239,7 +314,7 @@ void RecoveryController::UpdateSwing(const ChassisCycleInput &input,
                 kRecoveryEscapeLegRate * dt);
             leg_angle_reference_.Get(side) = MoveTowardAngle(
                 leg_angle_reference_.Get(side), input.pitch + 0.5 * kTwoPi,
-                kRecoverySwingAngleRateDeg * kDegToRad * dt);
+                kRecoverySwingFinishRateDeg * kDegToRad * dt);
             if (std::abs(std::remainder(
                     input.leg.Get(side).angle - input.pitch - 0.5 * kTwoPi,
                     kTwoPi)) < 10.0 * kDegToRad) {
@@ -250,8 +325,7 @@ void RecoveryController::UpdateSwing(const ChassisCycleInput &input,
                 leg_length_reference_.Get(side), kRecoveryMaximumLegLength,
                 kRecoveryExtendLegRate * dt);
             leg_angle_reference_.Get(side) =
-                MoveTowardAngle(leg_angle_reference_.Get(side), swing_target,
-                                kRecoverySwingAngleRateDeg * kDegToRad * dt);
+                MoveSwingAboveBody(leg_angle_reference_.Get(side), swing_target, dt);
         }
         const bool side_ready =
             std::abs(std::remainder(input.leg.Get(side).angle - swing_target,

@@ -27,15 +27,21 @@ class ChassisController {
         return state_machine_.state();
     }
 
+    JumpPhase jump_phase() const { return jump_controller_.phase(); }
+    const RecoveryController& recovery_controller() const {
+        return recovery_controller_;
+    }
+
    private:
     void UpdateControlState(const ChassisCycleInput &);
     void ComputeControlOutput(const ChassisCycleInput &,
                               ChassisControlOutput &);
+    const bool latch_jump_position_at_takeoff_;
     uint64_t last_us_ = 0;
     uint32_t loop_ticks_ = 0;
     RecoveryController recovery_controller_;
     ClimbStairsController climb_stairs_controller_;
-    double climb_position_error_ = 0.0;
+    double action_position_error_ = 0.0;
     BalanceController balance_controller_;
     ChassisInputReader input_reader_;
     SupportForceEstimator support_force_estimator_;

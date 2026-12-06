@@ -39,8 +39,8 @@ BodyMotionEstimator::BodyMotionEstimator(BodyMotionParameters parameters)
     : parameters_(parameters), contact_gate_(parameters.contact) {
     ValidateBodyMotionParameters(parameters_);
 }
-void BodyMotionEstimator::Reset() {
-    state_ = {};
+void BodyMotionEstimator::Reset(double initial_speed_mps) {
+    state_ = {.speed = initial_speed_mps};
     covariance_ = {1., 0., 0., 0., 1., 0., 0., 0., 1.};
     contact_gate_.Reset();
     diagnostics_ = {};
@@ -65,8 +65,18 @@ const BodyMotionState& BodyMotionEstimator::Update(
     Vector state;
     state << state_.speed, state_.acceleration, state_.acceleration_bias;
     Matrix covariance = Eigen::Map<const Matrix>(covariance_.data());
+    const bool imu_valid = input.acceleration_valid &&
+                           std::isfinite(input.forward_acceleration_mps2);
     Matrix transition = Matrix::Identity();
     transition(0, 1) = dt;
+    if (input.decay_unobserved_acceleration && !imu_valid) {
+        // Preserve short gaps, but do not integrate stale acceleration
+        // indefinitely when it cannot be observed during fast rotation.
+        constexpr double kUnobservedAccelerationDecayS = 0.05;
+        const double factor = -std::expm1(-dt / kUnobservedAccelerationDecayS);
+        transition(0, 1) = kUnobservedAccelerationDecayS * factor;
+        transition(1, 1) = 1.0 - factor;
+    }
     // One random acceleration increment per cycle: G=[dt²/2,dt,0].
     Vector driving;
     driving << .5 * dt * dt, dt, 0.;
@@ -77,8 +87,6 @@ const BodyMotionState& BodyMotionEstimator::Update(
     covariance =
         (transition * covariance * transition.transpose() + process).eval();
 
-    const bool imu_valid = input.acceleration_valid &&
-                           std::isfinite(input.forward_acceleration_mps2);
     if (imu_valid && input.acceleration_new_sample) {
         Correct(state, covariance, (Row() << 0., 1., 1.).finished(),
                 input.forward_acceleration_mps2,
@@ -87,8 +95,6 @@ const BodyMotionState& BodyMotionEstimator::Update(
     }
     diagnostics_.prior_speed_mps = state[0];
     diagnostics_.prior_speed_variance = covariance(0, 0);
-    // Contact and validity select whether the TWO-wheel observation exists.
-    // Residual magnitude never changes R or rejects a grounded observation.
     WheelContactInput contact_input;
     contact_input.center_speed_mps = input.center_speed_mps;
     contact_input.wheel_valid = input.wheel_valid;
@@ -102,14 +108,39 @@ const BodyMotionState& BodyMotionEstimator::Update(
     const bool double_support =
         diagnostics_.wheels[0].status == WheelSpeedStatus::kTrusted &&
         diagnostics_.wheels[1].status == WheelSpeedStatus::kTrusted;
-    if (double_support) {
-        const double speed =
-            .5 * input.center_speed_mps[0] + .5 * input.center_speed_mps[1];
-        Correct(state, covariance, (Row() << 1., 0., 0.).finished(), speed,
-                parameters_.wheel_speed_variance);
+    double speed = .5 * input.center_speed_mps[0] + .5 * input.center_speed_mps[1];
+    double measurement_weight = double_support ? 1.0 : 0.0;
+    constexpr double kMaxWheelObservationMps = 4.0;
+    if (input.landing_wheel_weights) {
+        // A single wheel needs a fresh yaw rate to be translated to body-center speed.
+        speed = 0.0;
+        measurement_weight = 0.0;
+        for (size_t side = 0; side < diagnostics_.wheels.size(); ++side) {
+            const double sample = input.center_speed_mps[side];
+            const double weight = 0.5 * (*input.landing_wheel_weights)[side];
+            if (input.yaw_valid && diagnostics_.wheels[side].status == WheelSpeedStatus::kTrusted &&
+                std::abs(sample) <= kMaxWheelObservationMps && weight > 0.0) {
+                speed += weight * sample;
+                measurement_weight += weight;
+            }
+        }
+        if (measurement_weight > 0.0) {
+            speed /= measurement_weight;
+        }
+    }
+    // For the default bilateral observation, yaw contributions cancel before the check.
+    if (measurement_weight > 0.0 && std::abs(speed) > kMaxWheelObservationMps) {
+        for (auto& wheel : diagnostics_.wheels) {
+            wheel.status = WheelSpeedStatus::kRejected;
+            wheel.confidence = 0.;
+            wheel.evidence |= kHardRejection;
+        }
+    } else if (measurement_weight > 0.0) {
+        const double variance = parameters_.wheel_speed_variance / measurement_weight;
+        Correct(state, covariance, (Row() << 1., 0., 0.).finished(), speed, variance);
         diagnostics_.fused_wheel_speed_mps = speed;
         diagnostics_.wheel_speed_used = true;
-        diagnostics_.wheel_speed_variance = parameters_.wheel_speed_variance;
+        diagnostics_.wheel_speed_variance = variance;
     }
     if (!state.allFinite() || !covariance.allFinite()) {
         Reset();

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <optional>
 
 #include "chassis/estimation/wheel_contact_gate.h"
 
@@ -37,6 +38,9 @@ struct BodyMotionObservation {
     bool acceleration_new_sample =
         true;  // do not correct repeatedly with one IMU frame
     double dt_s = 0.001;
+    bool decay_unobserved_acceleration = false;
+    // Per-wheel share of the nominal bilateral measurement, restored after landing.
+    std::optional<std::array<double, 2>> landing_wheel_weights{};
 };
 
 struct BodyMotionDiagnostics {
@@ -68,7 +72,7 @@ struct BodyMotionDiagnostics {
 class BodyMotionEstimator {
    public:
     explicit BodyMotionEstimator(BodyMotionParameters parameters = {});
-    void Reset();
+    void Reset(double initial_speed_mps = 0.0);
     const BodyMotionState& state() const { return state_; }
     const BodyMotionState& Update(const BodyMotionObservation& observation);
     const BodyMotionDiagnostics& diagnostics() const {

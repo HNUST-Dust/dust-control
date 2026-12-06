@@ -60,6 +60,17 @@ NUC execution为simulate:false、realtime:true；默认enable_output:false。
 Orb模拟应明确simulate:true、realtime:false、enable_output:false。
 不因构建关闭IgH就自动进入模拟。
 
+### 从 MuJoCo 配置迁移到实机
+
+实机使用本仓库的 `config/chassis_params.yaml`。仿真仓库的
+`chassis3_params.yaml` 含单独标定的跳跃、落地和支持力参数。实机联调时先记录
+两侧腿的限位长度、电机反馈与估计支持力。实机配置先使用 170 mm 的支持力可信
+下界，上界等测量机械限位后再设置。当前气弹簧补偿使用 CAD 铰点和每侧 300 N
+标称力，联调时核对装配方向、安装点和实测推力。
+
+`ros-orb` 用于离线检查。实机在 NUC 上用 `ros-nuc` 编译，保持输出关闭检查
+EtherCAT、IMU 和电机反馈，再按原遥控流程进行有支撑的低速验证。
+
 旧配置balance.lqr仅保留roll_sign；删除enabled和shadow_only。
 当前使用7°经验腿角参考、速度Q权重1，候选非零工作点尚未启用。
 配置启动时加载，修改后重启生效，本身不需要重新编译。

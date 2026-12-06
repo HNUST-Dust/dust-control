@@ -16,10 +16,14 @@ constexpr double kJumpPrecompressSpeedTolerance = 0.2;
 constexpr uint32_t kJumpPrecompressTimeoutMs = 200;
 constexpr double kJumpJointBThrustSign = 1;
 constexpr double kJumpJointDThrustSign = -1;
-constexpr double kJumpThrustExitLegLength = 0.33;
 constexpr uint32_t kJumpThrustTimeoutMs = 300;
-constexpr double kJumpAirRetractLegLength = 0.16;
+constexpr double kJumpThrustWheelBlendStart = 0.230;
+constexpr double kJumpThrustWheelBlendFull = 0.265;
+constexpr double kJumpThrustWheelMaxInitialPitchDeg = 2.0;
+constexpr double kJumpThrustWheelMaxInitialPitchRateDegS = 10.0;
+constexpr double kJumpStationaryMaxWheelSpeedMps = 0.08;
 constexpr double kJumpAirRetractRate = 2.5;
+constexpr double kJumpAirRetractRateTrackingTimeS = 0.10;
 constexpr double kJumpAirRetractGravityFeedforward = -12.0;
 constexpr double kJumpAirRetractLengthTolerance = 0.01;
 constexpr uint32_t kJumpAirRetractHoldMs = 100;
@@ -53,7 +57,10 @@ void JumpController::Reset() {
     air_retract_hold_s_ = 0.0;
     theta_reference_ = {};
     yaw_reference_ = 0.0;
+    thrust_pitch_wheel_feedforward_nm_ = 0.0;
+    landing_pitch_feedback_scale_ = 0.0;
     retract_reference_ = {};
+    landing_wheel_support_time_s_ = {};
     airborne_controller_.Reset();
 }
 
@@ -73,6 +80,26 @@ JumpControllerOutput JumpController::Update(const ChassisCycleInput &input) {
     const double dt = std::clamp(input.dt, 0.0005, 0.01);
     if (phase_ == JumpPhase::kInit) {
         theta_reference_ = {input.theta.left, input.theta.right};
+        // Lock the correction at the request edge, before precompression changes the pose.
+        const bool steady_pitch =
+            std::abs(input.pitch) <= kJumpThrustWheelMaxInitialPitchDeg * kDegToRad &&
+            std::abs(input.pitch_rate) <= kJumpThrustWheelMaxInitialPitchRateDegS * kDegToRad;
+        const double wheel_speed = std::max(std::abs(input.wheel_motor_speed_rpm.left),
+                                            std::abs(input.wheel_motor_speed_rpm.right)) *
+            kRpmToRadPerSec * config_.wheel_radius / config_.wheel_reduction;
+        const bool stationary =
+            std::abs(input.remote.chassis_x) <= config_.remote_deadband &&
+            std::abs(input.remote.chassis_rotate) <= config_.remote_deadband &&
+            wheel_speed <= kJumpStationaryMaxWheelSpeedMps;
+        const double feedforward = stationary
+            ? config_.jump_stationary_thrust_pitch_wheel_feedforward_nm.value_or(
+                  config_.jump_thrust_pitch_wheel_feedforward_nm)
+            : config_.jump_thrust_pitch_wheel_feedforward_nm;
+        thrust_pitch_wheel_feedforward_nm_ = steady_pitch ? feedforward : 0.0;
+        landing_pitch_feedback_scale_ = stationary
+            ? config_.jump_stationary_landing_pitch_feedback_scale.value_or(
+                  config_.jump_landing_pitch_feedback_scale)
+            : config_.jump_landing_pitch_feedback_scale;
         yaw_reference_ = static_cast<double>(input.imu.yaw_deg) * kDegToRad;
         total_elapsed_s_ = 0.0;
         EnterPhase(JumpPhase::kPreCompress, input);
@@ -110,8 +137,26 @@ void JumpController::UpdatePhase(const ChassisCycleInput &input, double dt,
             break;
         case JumpPhase::kAir: {
             const FlightControllerOutput airborne =
-                airborne_controller_.Update(input);
+                airborne_controller_.Update(input, true,
+                    {config_.jump_landing_leg_length, landing_pitch_feedback_scale_,
+                     config_.jump_landing_support_weight_fraction, config_.jump_touchdown_support_n,
+                     config_.jump_landing_grounded_support_weight_fraction});
             output.control = airborne.control;
+            if (const auto ramp = config_.jump_landing_wheel_ramp_s; ramp && !airborne.failed) {
+                const double minimum_force = config_.motion_estimation.contact.contact_on_fraction *
+                    config_.robot_mass * chassis_config::kGravity;
+                const auto wheel_weight = [&](Side side) {
+                    const bool supported = airborne.touched_down.Get(side) &&
+                        input.feedback_valid && input.imu_fresh && input.support_force_valid &&
+                        config_.IsSupportForceLegLengthTrusted(input.leg.Get(side).length) &&
+                        input.measured_support_force_n.Get(side) >= minimum_force;
+                    double &elapsed = landing_wheel_support_time_s_.Get(side);
+                    elapsed = supported ? std::min(elapsed + dt, *ramp) : 0.0;
+                    return elapsed / *ramp;
+                };
+                output.landing_wheel_weights = {
+                    wheel_weight(Side::kLeft), wheel_weight(Side::kRight)};
+            }
             if (airborne.failed) {
                 EnterPhase(JumpPhase::kFailed, input);
             } else if (airborne.finished) {
@@ -151,8 +196,13 @@ void JumpController::UpdateThrust(const ChassisCycleInput &input,
     output.bypass_gas_spring_compensation = true;
     double actuator[kOutputCount] = {};
     ComputeAttitudeControl(input, actuator);
-    output.physical_wheel_torque = {actuator[kLeftWheel],
-                                    actuator[kRightWheel]};
+    const double shortest_leg = std::min(input.leg.left.length, input.leg.right.length);
+    const double blend = std::clamp(
+        (shortest_leg - kJumpThrustWheelBlendStart) /
+            (kJumpThrustWheelBlendFull - kJumpThrustWheelBlendStart), 0.0, 1.0);
+    const double wheel_feedforward = blend * thrust_pitch_wheel_feedforward_nm_;
+    output.physical_wheel_torque = {actuator[kLeftWheel] + wheel_feedforward,
+                                    actuator[kRightWheel] + wheel_feedforward};
     ComputeVmcLeg(input, Side::kLeft, input.leg.left.length, 0.0, 0.0,
                   actuator[kLeftLegTorque], output);
     ComputeVmcLeg(input, Side::kRight, input.leg.right.length, 0.0, 0.0,
@@ -172,8 +222,8 @@ void JumpController::UpdateThrust(const ChassisCycleInput &input,
                                       config_.jump_thrust_torque,
                        -config_.joint_torque_limit, config_.joint_torque_limit);
     }
-    if (input.leg.left.length >= kJumpThrustExitLegLength &&
-        input.leg.right.length >= kJumpThrustExitLegLength) {
+    if (input.leg.left.length >= config_.jump_thrust_exit_leg_length &&
+        input.leg.right.length >= config_.jump_thrust_exit_leg_length) {
         EnterPhase(JumpPhase::kAirRetract, input);
     } else if (phase_elapsed_s_ >=
                static_cast<double>(kJumpThrustTimeoutMs) * 0.001) {
@@ -185,16 +235,17 @@ void JumpController::UpdateAirRetract(const ChassisCycleInput &input, double dt,
                                       ChassisControlOutput &output) {
     double actuator[kOutputCount] = {};
     ComputeAttitudeControl(input, actuator);
+    const double target_length = config_.jump_air_retract_leg_length;
     const double maximum_delta = kJumpAirRetractRate * dt;
     retract_reference_.left = MoveToward(
-        retract_reference_.left, kJumpAirRetractLegLength, maximum_delta);
+        retract_reference_.left, target_length, maximum_delta);
     retract_reference_.right = MoveToward(
-        retract_reference_.right, kJumpAirRetractLegLength, maximum_delta);
-    const double left_rate = retract_reference_.left > kJumpAirRetractLegLength
+        retract_reference_.right, target_length, maximum_delta);
+    const double left_rate = retract_reference_.left > target_length
                                  ? -kJumpAirRetractRate
                                  : 0.0;
     const double right_rate =
-        retract_reference_.right > kJumpAirRetractLegLength
+        retract_reference_.right > target_length
             ? -kJumpAirRetractRate
             : 0.0;
     ComputeVmcLeg(input, Side::kLeft, retract_reference_.left, left_rate,
@@ -204,9 +255,9 @@ void JumpController::UpdateAirRetract(const ChassisCycleInput &input, double dt,
                   kJumpAirRetractGravityFeedforward, actuator[kRightLegTorque],
                   output);
     const bool retracted =
-        std::abs(input.leg.left.length - kJumpAirRetractLegLength) <=
+        std::abs(input.leg.left.length - target_length) <=
             kJumpAirRetractLengthTolerance &&
-        std::abs(input.leg.right.length - kJumpAirRetractLegLength) <=
+        std::abs(input.leg.right.length - target_length) <=
             kJumpAirRetractLengthTolerance &&
         std::abs(input.leg.left.length_rate) <=
             kJumpPrecompressSpeedTolerance &&
@@ -266,10 +317,17 @@ void JumpController::ComputeVmcLeg(const ChassisCycleInput &input, Side side,
     const LegKinematics &leg = input.leg.Get(side);
     const LegHardwareMap &hardware = config_.leg_hardware(side == Side::kRight);
     // 推力阶段仅通过 VMC 计算切向姿态力矩，不引入轴向阻尼。
+    double damping_speed = phase_ == JumpPhase::kThrust ? 0.0 : leg.length_rate;
+    if (phase_ == JumpPhase::kAirRetract) {
+        // 跟踪有界的收腿速度，速度参考随当前腿长误差缩小，在目标处归零。
+        const double retract_rate = std::clamp(
+            (target_length - leg.length) / kJumpAirRetractRateTrackingTimeS,
+            -kJumpAirRetractRate, 0.0);
+        damping_speed -= config_.jump_air_retract_rate_tracking * retract_rate;
+    }
     const LegVmcOutput vmc =
         ComputeLegVmc(leg, target_length, support_force, 0.0,
-                      hardware.vmc_torque_sign * leg_torque,
-                      phase_ == JumpPhase::kThrust ? 0.0 : leg.length_rate,
+                      hardware.vmc_torque_sign * leg_torque, damping_speed,
                       target_rate, config_);
     output.leg_axial_force.Get(side) = vmc.axial_force;
     output.body_on_leg_torque.Get(side) = leg_torque;

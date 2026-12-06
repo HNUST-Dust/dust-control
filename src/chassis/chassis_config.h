@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "chassis/estimation/body_motion_estimator.h"
@@ -55,11 +56,12 @@ namespace dust_control::chassis {
 // 启动时加载后按值复制给使用者，控制周期不读 YAML、不访问全局可变配置。
 struct ChassisConfig {
     BodyMotionParameters motion_estimation;
-    // -1 disables uncalibrated acceleration fusion; otherwise raw HI91 axis
+    // -1 disables uncalibrated forward acceleration; otherwise raw HI91 axis
     // 0..2. Selected/signed axis must align with BODY forward, with pitch
     // convention verified.
     int forward_acceleration_axis = -1;
     double forward_acceleration_sign = 1.0;
+    bool forward_acceleration_fusion_enabled = true;
     // Scalar forward model omits lateral-velocity and IMU lever-arm spin terms.
     double acceleration_max_yaw_rate =
         0.5;  // rad/s, outside: wheel-only estimation
@@ -75,6 +77,7 @@ struct ChassisConfig {
     double remote_deadband = 0.05;
     double min_commanded_leg_length = 0.15;
     double max_commanded_leg_length = 0.33;
+    double post_climb_leg_length = 0.24;
     double max_body_speed = 1.6;
     double body_acceleration_limit = 0.8;
     double max_turn_wheel_speed = 2.7;
@@ -82,8 +85,12 @@ struct ChassisConfig {
     double turn_torque_limit = 1.2;
     double roll_compensation_kp = 80.0;
     double roll_compensation_force_limit = 20.0;
+    double single_support_roll_force_limit = 0.0;
     double joint_torque_limit = 54.0;
     double tilt_cutoff_deg = 75.0;
+    double liftoff_min_leg_length_m = 0.17;
+    std::optional<double> liftoff_max_leg_length_m;
+    bool IsSupportForceLegLengthTrusted(double length) const;
     double length_ab = 0.0945;
     double length_bc = 0.1125;
     double length_cd = 0.116;
@@ -97,12 +104,35 @@ struct ChassisConfig {
     double joint_speed_kp = 4.0;
     double gas_spring_left_force = 300.0;
     double gas_spring_right_force = 300.0;
-    double gas_spring_left_upper_offset = 0.05;
-    double gas_spring_right_upper_offset = -0.05;
-    double gas_spring_lower_distance = 0.05;
+    double gas_spring_upper_along_ag = 0.01315673;
+    double gas_spring_left_upper_offset = 0.04303371;
+    double gas_spring_right_upper_offset = -0.04303371;
+    double gas_spring_lower_distance = 0.0505;
     double support_wheel_mass = 0.6;
     double flight_airborne_push_force = 80.0;
+    bool flight_single_support_roll_enabled = false;
+    bool flight_roll_use_joint_torque_limit = false;
+    bool flight_step_down_leg_coordination_enabled = false;
+    std::optional<double> flight_return_max_height_difference_m;
+    bool flight_return_requires_stable_landing = false;
     double jump_thrust_torque = 30.0;
+    double jump_thrust_exit_leg_length = 0.33;
+    double jump_air_retract_leg_length = 0.16;
+    double jump_air_retract_rate_tracking = 0.0;
+    std::optional<double> jump_landing_leg_length;
+    std::optional<double> jump_landing_support_weight_fraction;
+    std::optional<double> jump_landing_grounded_support_weight_fraction;
+    std::optional<double> jump_landing_wheel_ramp_s;
+    bool jump_latch_position_at_takeoff = false;
+    double jump_landing_position_ramp_s = 0.0;
+    double jump_landing_neutral_deceleration_mps2 = 0.0;
+    std::optional<double> jump_touchdown_support_n;
+    double jump_precompress_speed_retention = 0.0;
+    std::optional<double> jump_precompress_high_speed_retention;
+    double jump_landing_pitch_feedback_scale = 0.0;
+    std::optional<double> jump_stationary_landing_pitch_feedback_scale;
+    double jump_thrust_pitch_wheel_feedforward_nm = 0.0;
+    std::optional<double> jump_stationary_thrust_pitch_wheel_feedforward_nm;
     double leg_length_kp = 600.0;
     double leg_length_ki = 100.0;
     double leg_length_kd = 120.0;

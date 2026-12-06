@@ -51,6 +51,11 @@ ControlOutput Controller::Tick(const ControlInput& frame) {
     const auto sequence = impl_->sequence == UINT32_MAX ? 1U : impl_->sequence + 1U;
     chassis::ControllerInputs input{};
     const auto& c = frame.chassis;
+    if (const auto& force = c.wheel_ground_force;
+        force && std::isfinite(force->left_n) && force->left_n >= 0.0 &&
+        std::isfinite(force->right_n) && force->right_n >= 0.0) {
+        input.wheel_ground_force_n = {force->left_n, force->right_n};
+    }
     const std::array axes{&c.left_wheel, &c.right_wheel, &c.left_b, &c.left_d,
                           &c.right_b, &c.right_d};
     for (std::size_t i = 0; i < axes.size(); ++i) {
@@ -108,8 +113,10 @@ ControlOutput Controller::Tick(const ControlInput& frame) {
         input.remote.run = request->run;
         input.remote.chassis_x = request->forward;
         input.remote.chassis_rotate = request->turn;
+        input.remote.fast_spin = request->fast_spin;
         input.remote.leg_length_delta = request->leg_length_rate;
         input.remote.climb_stairs = request->climb_stairs;
+        input.remote.jump = request->jump;
     }
     input.remote_disable_pose = !input.remote.robot_enable;
 
@@ -129,7 +136,27 @@ ControlOutput Controller::Tick(const ControlInput& frame) {
         {observed.leg.left.angle, observed.leg.right.angle},
         observed.hip_height_valid, observed.hip_height_m, observed.pitch, observed.pitch_rate,
         {observed.theta.left, observed.theta.right},
-        output.motion.valid, output.motion.target_speed, output.motion.estimated_speed};
+        output.motion.valid, output.motion.target_speed, output.motion.estimated_speed,
+        observed.support_force_valid,
+        {observed.raw_support_force_n.left, observed.raw_support_force_n.right},
+        {observed.measured_support_force_n.left, observed.measured_support_force_n.right},
+        observed.liftoff_elapsed_s,
+        output.motion.target_position, output.motion.estimated_position,
+        output.motion.unclamped_position_error,
+        {observed.longitudinal_leg_force_n.left, observed.longitudinal_leg_force_n.right}};
+    if (impl_->chassis_controller.state() == chassis::ChassisControlState::kRecovery) {
+        const auto& recovery = impl_->chassis_controller.recovery_controller();
+        const auto& reference = recovery.leg_angle_reference();
+        result.observation.recovery = RecoveryObservation{
+            static_cast<uint8_t>(recovery.phase()), observed.imu.vertical_accel_g,
+            recovery.phase_elapsed_s(), recovery.upright_elapsed_s(),
+            {reference.left, reference.right},
+            {observed.leg.left.angle, observed.leg.right.angle}};
+    }
+    if (impl_->chassis_controller.state() == chassis::ChassisControlState::kJump) {
+        result.observation.jump_phase =
+            static_cast<std::uint8_t>(impl_->chassis_controller.jump_phase());
+    }
     return result;
 }
 }  // namespace dust_control::control

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <numbers>
 #include <string_view>
 
 #include "chassis/balance/balance_controller.h"
@@ -139,6 +140,67 @@ void ResetContracts() {
     assert(expected == Values(controller, after));
 }
 
+void LandingNeutralDecelerationPreservesDrivingCommands() {
+    chassis::ChassisConfig config;
+    config.body_acceleration_limit = 1.6;
+    config.jump_landing_neutral_deceleration_mps2 = 3.6;
+    chassis::BalanceController jump(3.69, config), flight(3.69, config);
+    auto input = ResetInput();
+    input.feedback_valid = input.imu_fresh = input.support_force_valid = true;
+    input.measured_support_force_n = {60.0, 60.0};
+    chassis::ChassisControlOutput jump_output{}, flight_output{};
+    for (int i = 0; i < 100; ++i) {
+        jump.UpdateMotionEstimation(input, jump_output, true);
+        flight.UpdateMotionEstimation(input, flight_output, true);
+    }
+    jump.ResumeAfterJump(input, 0.0);
+    flight.ResumeAfterAction(input, 0.0, true);
+    jump.Update(input, jump_output);
+    flight.Update(input, flight_output);
+    const double initial_speed = std::abs(jump_output.motion.target_speed);
+    assert(initial_speed > 0.01);
+    assert(jump_output.motion.target_speed == flight_output.motion.target_speed);
+
+    input.remote.chassis_x = 0.0;
+    jump.Update(input, jump_output);
+    flight.Update(input, flight_output);
+    assert(std::abs(initial_speed - std::abs(jump_output.motion.target_speed) - 0.0036) < 1e-8);
+    assert(std::abs(initial_speed - std::abs(flight_output.motion.target_speed) - 0.0016) < 1e-8);
+}
+
+void LandingPositionFeedbackRampsAfterBuffer() {
+    chassis::BalanceController immediate, gradual;
+    auto input = ResetInput();
+    input.feedback_valid = input.imu_fresh = input.support_force_valid = true;
+    input.measured_support_force_n = {60.0, 60.0};
+    input.remote.chassis_x = input.remote.chassis_rotate = 0.0;
+    input.wheel_motor_speed_rpm = {};
+    input.imu.yaw_rate_rad_s = 0.0;
+    immediate.ResumeAfterAction(input, 0.12, true);
+    gradual.ResumeAfterAction(input, 0.12, true, 0.15);
+    chassis::ChassisControlOutput full{}, ramped{};
+    double buffered_torque = 0.0;
+    double full_step = 0.0;
+    for (int tick = 0; tick <= 450; ++tick) {
+        immediate.Update(input, full);
+        gradual.Update(input, ramped);
+        const double before = full.physical_wheel_torque.left;
+        const double after = ramped.physical_wheel_torque.left;
+        if (tick < 300 || tick == 450) {
+            assert(std::abs(after - before) < 1e-8);
+        }
+        if (tick == 299) {
+            buffered_torque = before;
+        } else if (tick == 300) {
+            full_step = before - buffered_torque;
+            assert(std::abs(full_step) > 1e-5);
+            assert(std::abs(after - buffered_torque) < 1e-8);
+        } else if (tick == 375) {
+            assert(std::abs(after - (buffered_torque + 0.5 * full_step)) < 1e-8);
+        }
+    }
+}
+
 // 模拟运动中腾空和落地：对照同输入、不中断的 KF，验证交接没有暗中复位。
 void MotionContinuity() {
     chassis::ChassisConfig config;
@@ -199,7 +261,7 @@ void MotionContinuity() {
     controller.SynchronizeReferences(input);
     controller.SynchronizeReferences(input);
     input.wheel_motor_speed_rpm = {120, -90};
-    input.forward_acceleration_mps2 = 60;
+    input.forward_acceleration_mps2 = 20;
     // 落地冲击新帧：同步后应与未重置 KF 完全一致，而非重新分配初始零偏。
     ++input.imu.sequence;
     controller.Update(input, actual);
@@ -216,6 +278,79 @@ void MotionContinuity() {
     fresh.Update(input, expected);
     same_estimate();
     assert(Values(controller, actual) == Values(fresh, expected));
+}
+
+void ImpactProtection() {
+    for (const int direction : {-1, 1}) {
+        chassis::ChassisConfig config;
+        config.forward_acceleration_fusion_enabled = false;
+        chassis::BalanceController controller(2.0, config);
+        auto input = ResetInput();
+        input.feedback_valid = input.imu_fresh = input.support_force_valid = true;
+        input.measured_support_force_n = {60, 60};
+        input.forward_acceleration_sample_valid = true;
+        input.forward_acceleration_valid = true;
+        input.remote.chassis_x = direction;
+        input.remote.chassis_rotate = 0;
+        input.imu.yaw_rate_rad_s = 0;
+        // A credible approach can briefly exceed the commanded speed limit.
+        const double approach_rpm = 1.3 * config.max_body_speed *
+            config.wheel_reduction / (config.wheel_radius * chassis::chassis_config::kRpmToRadPerSec);
+        input.wheel_motor_speed_rpm = {-approach_rpm * direction, approach_rpm * direction};
+        const auto tick = [&](bool new_imu = true) {
+            if (new_imu) {
+                ++input.imu.sequence;
+                input.imu.precise_timestamp_us += 1000;
+            }
+            controller.UpdateImpactProtection(input, true);
+            chassis::ChassisControlOutput output;
+            output.joint_control_active = true;
+            controller.Update(input, output);
+            return output;
+        };
+
+        for (int i = 0; i < 1000; ++i) {
+            tick();
+        }
+        input.forward_acceleration_mps2 = 50.0 * direction;
+        for (int i = 0; i < 3; ++i) {
+            const auto output = tick();
+            assert(direction * output.motion.estimated_speed > 0.4);
+            assert(direction * output.motion.target_speed > 0.0);
+            assert(!output.motion.estimation.acceleration_used);
+        }
+
+        if (direction > 0) {
+            input.remote.chassis_x = 0.0;  // Coasting into the wall after releasing the stick.
+        }
+        input.forward_acceleration_mps2 *= -1;
+        assert(direction * tick().motion.target_speed > 0.0);
+        for (int i = 0; i < 4; ++i) {
+            assert(direction * tick(false).motion.target_speed > 0.0);
+        }
+        input.imu.yaw_rate_rad_s = 0.8;  // The impact itself yaws the chassis.
+        input.forward_acceleration_valid = false;
+        const auto before_impact = tick();
+        assert(direction * before_impact.motion.target_speed > 0.0);
+        const auto impact = tick();
+        assert(impact.motion.target_speed == 0.0);
+        assert(impact.motion.target_position == impact.motion.estimated_position);
+        assert(!impact.motion.estimation.wheel_speed_used);
+        assert(!impact.motion.estimation.acceleration_used);
+        assert(std::abs(impact.motion.estimated_speed - before_impact.motion.estimated_speed) < 0.1);
+        assert(impact.joint_control_active);
+
+        input.forward_acceleration_mps2 = 0.0;
+        input.wheel_motor_speed_rpm = {};
+        for (int i = 0; i < 120; ++i) {
+            assert(tick().motion.target_speed == 0.0);
+        }
+        const auto blocked = tick();
+        assert(blocked.motion.estimation.wheel_speed_used);
+        assert(!blocked.motion.estimation.acceleration_used);
+        input.remote.chassis_x = -direction;
+        assert(direction * tick().motion.target_speed < 0.0);
+    }
 }
 
 void Run(bool trace, double wheel_budget) {
@@ -310,12 +445,97 @@ void Run(bool trace, double wheel_budget) {
         }
     }
 }
+void ConfiguredPostClimbLegLength() {
+    chassis::ChassisConfig config;
+    config.post_climb_leg_length = 0.235;
+    chassis::BalanceController controller(2.0, config);
+    auto input = ResetInput();
+    input.leg.left.length = input.leg.right.length = 0.20;
+    controller.ResumeAfterClimb(input, 0.0);
+    for (int tick = 0; tick < 200; ++tick) {
+        chassis::ChassisControlOutput output{};
+        controller.Update(input, output);
+    }
+    assert(controller.target_leg_length() == 0.235);
+}
+
+void FastSpinYawDerating() {
+    const chassis::ChassisConfig config;
+    const auto check = [&](bool fast_spin, double command, double left_deg, double right_deg,
+                           double expected_scale) {
+        chassis::BalanceController controller(2.0, config);
+        auto input = ResetInput();
+        input.remote.fast_spin = fast_spin;
+        input.remote.chassis_rotate = command;
+        input.theta = {left_deg * std::numbers::pi / 180.0,
+                       right_deg * std::numbers::pi / 180.0};
+        chassis::ChassisControlOutput output{};
+        const auto settle_ticks = static_cast<int>(std::ceil(
+            config.max_yaw_rate() / (config.yaw_acceleration_limit() * input.dt)));
+        for (int tick = 0; tick <= settle_ticks; ++tick) {
+            controller.Update(input, output);
+        }
+        const double expected = -command * config.max_yaw_rate() * expected_scale;
+        assert(std::abs(controller.target_yaw_rate() - expected) < 1e-9);
+        if (expected_scale < 1.0) {
+            const double yaw = input.imu.yaw_deg * std::numbers::pi / 180.0;
+            assert(std::abs(controller.target_yaw_angle() - yaw) < 1e-9);
+        }
+    };
+    check(true, 1.0, 5.0, 0.0, 1.0);
+    check(true, 1.0, 8.5, 0.0, 0.5);
+    check(true, -1.0, 0.0, 8.5, 0.5);
+    check(true, 1.0, 12.0, 0.0, 0.0);
+    check(true, 1.0, -15.0, 0.0, 0.0);
+    check(true, 1.0, -176.0, 175.5, 0.5);
+    check(false, 1.0, 15.0, 0.0, 1.0);
+}
+
+void SingleSupportRollFeedback() {
+    chassis::ChassisConfig config;
+    config.single_support_roll_force_limit = 40.0;
+    auto input = ResetInput();
+    input.feedback_valid = input.imu_fresh = input.support_force_valid = true;
+    input.measured_support_force_n = {0.0, 70.0};
+    input.roll = input.roll_rate = 0.0;
+    const auto update = [&](const chassis::ChassisCycleInput& sample) {
+        chassis::BalanceController controller(2.0, config);
+        chassis::ChassisControlOutput output{};
+        output.joint_control_active = true;
+        controller.Update(sample, output);
+        assert(output.joint_control_active);
+        assert(!output.lqr.height_control_active);
+        return output;
+    };
+    const auto baseline = update(input);
+    input.roll = -0.02;
+    const auto angle = update(input);
+    input.roll = 0.0;
+    input.roll_rate = -0.2;
+    const auto rate = update(input);
+    for (const auto& output : {angle, rate}) {
+        assert(output.roll_compensation_force > 0.0);
+        assert(output.leg_axial_force.left > baseline.leg_axial_force.left);
+        assert(output.leg_axial_force.right < baseline.leg_axial_force.right);
+        assert(output.physical_wheel_torque.left == 0.0);
+    }
+    input.roll_rate = -5.0;
+    assert(update(input).roll_compensation_force == 40.0);
+    input.measured_support_force_n = {70.0, 70.0};
+    assert(update(input).roll_compensation_force == 0.0);
+}
 }  // namespace
 int main(int argc, char** argv) {
     const bool trace = argc == 2 && std::string_view(argv[1]) == "--trace";
     std::cout << std::setprecision(17);
     ResetContracts();
     MotionContinuity();
+    LandingPositionFeedbackRampsAfterBuffer();
+    LandingNeutralDecelerationPreservesDrivingCommands();
+    ImpactProtection();
+    ConfiguredPostClimbLegLength();
+    FastSpinYawDerating();
+    SingleSupportRollFeedback();
     Run(trace, 0.0);
     Run(trace, 2.0);
 }

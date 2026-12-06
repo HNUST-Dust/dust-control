@@ -4,7 +4,7 @@
 #include <cstdint>
 
 namespace dust_control::chassis {
-// Codes 3,5,6 and evidence bits 4..6 are reserved for reading historical logs.
+// Codes 3 and 5 and evidence bits 4 and 5 are retained for historical logs.
 enum class WheelSpeedStatus : uint8_t {
     kUnavailable = 0,
     kAirborne = 1,
