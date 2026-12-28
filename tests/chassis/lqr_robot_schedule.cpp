@@ -32,7 +32,7 @@ int main() {
         const Lqr controller(evaluation.design, limits);
         Lqr::Reference reference;
         reference.state[Lqr::kHeight] = 0.058 + samples[i].leg_length_m;
-        reference.feedforward[Lqr::kLeftVerticalForce] = 12.054 * 9.80665 / 2;
+        reference.feedforward[Lqr::kLeftVerticalForce] = 16.631 * 9.80665 / 2;
         reference.feedforward[Lqr::kRightVerticalForce] =
             reference.feedforward[Lqr::kLeftVerticalForce];
         auto measured = reference.state;

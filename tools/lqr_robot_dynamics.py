@@ -42,10 +42,10 @@ class RobotParameters:
     wheel_radius_m: float = 0.058
     half_track_m: float = 0.215
     leg_mass_each_kg: float = 1.033
-    body_mass_kg: float = 8.788
-    body_pitch_inertia_kg_m2: float = 0.144238029
-    body_yaw_inertia_kg_m2: float = 0.229853812
-    body_com_offset_m: float = -0.05327
+    body_mass_kg: float = 13.365
+    body_pitch_inertia_kg_m2: float = 0.314045970
+    body_yaw_inertia_kg_m2: float = 0.245793547
+    body_com_offset_m: float = 0.01479
     gravity_m_s2: float = 9.80665
 
 

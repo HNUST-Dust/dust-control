@@ -56,7 +56,7 @@ void ValidateChassisConfig(const ChassisConfig& config) {
     }
     // 增益对应固定质量/轮径/轮距及 CSV；不允许悄悄使用另一台机器的增益。
     if (
-        (std::abs(config.robot_mass - 12.054) > 1e-8 ||
+        (std::abs(config.robot_mass - 16.631) > 1e-8 ||
          std::abs(config.wheel_radius - 0.058) > 1e-8 ||
          std::abs(config.wheel_reduction - 15.764705882352942) > 1e-8 ||
          std::abs(config.half_wheel_track - 0.215) > 1e-8 ||
@@ -199,6 +199,34 @@ void ValidateChassisConfig(const ChassisConfig& config) {
         config.gas_spring_right_force < 0.0) {
         throw std::runtime_error(
             "Invalid chassis parameter: gas_spring.right_spring_force_n");
+    }
+    if (!std::isfinite(config.gas_spring_left_stiffness) ||
+        config.gas_spring_left_stiffness < 0.0) {
+        throw std::runtime_error(
+            "Invalid chassis parameter: "
+            "gas_spring.left_spring_stiffness_n_per_m");
+    }
+    if (!std::isfinite(config.gas_spring_right_stiffness) ||
+        config.gas_spring_right_stiffness < 0.0) {
+        throw std::runtime_error(
+            "Invalid chassis parameter: "
+            "gas_spring.right_spring_stiffness_n_per_m");
+    }
+    if (!std::isfinite(config.gas_spring_left_reference_length) ||
+        config.gas_spring_left_reference_length < 0.0 ||
+        (config.gas_spring_left_stiffness > 0.0 &&
+         config.gas_spring_left_reference_length <= 0.0)) {
+        throw std::runtime_error(
+            "Invalid chassis parameter: "
+            "gas_spring.left_spring_reference_length_m");
+    }
+    if (!std::isfinite(config.gas_spring_right_reference_length) ||
+        config.gas_spring_right_reference_length < 0.0 ||
+        (config.gas_spring_right_stiffness > 0.0 &&
+         config.gas_spring_right_reference_length <= 0.0)) {
+        throw std::runtime_error(
+            "Invalid chassis parameter: "
+            "gas_spring.right_spring_reference_length_m");
     }
     if (!std::isfinite(config.gas_spring_upper_along_ag)) {
         throw std::runtime_error(

@@ -7,7 +7,7 @@ mechanics:
   wheel_reduction: 15.764705882352942
   wheel_radius_m: 0.058
   half_wheel_track_m: 0.215
-  robot_mass_kg: 12.054
+  robot_mass_kg: 16.631
   leg_geometry_m:
     ab: 0.0945
     bc: 0.1125
@@ -35,9 +35,14 @@ stool:
   joint_position_max_speed_rad_s: 44.0
   joint_speed_kp: 4.0
 gas_spring:
-  # 标称推力及 CAD 铰点。上铰点以 A 为原点，沿 A→G 与法向分别配置。
+  # 标称推力、一阶行程刚度及 CAD 铰点。F(L) = F_ref + k * (L_ref - L)，k=0 退化为常值推力。
+  # 可通过 tools/capture_gas_spring_identification.py 与 tools/identify_gas_spring.py 实机辨识后回填。
   left_spring_force_n: 300.0
   right_spring_force_n: 300.0
+  left_spring_stiffness_n_per_m: 0.0
+  right_spring_stiffness_n_per_m: 0.0
+  left_spring_reference_length_m: 0.0
+  right_spring_reference_length_m: 0.0
   spring_upper_along_ag_m: 0.01315673
   left_spring_upper_offset_m: 0.04303371
   right_spring_upper_offset_m: -0.04303371
@@ -50,7 +55,8 @@ flight:
   # Set liftoff_max_leg_length_m after measuring the upper stop on hardware.
   airborne_push_force_n: 80.0
 jump:
-  thrust_torque_nm: 30.0
+  # 新高压低阻尼气弹簧爆发力更强，首次试跳建议从保守推力起步（旧值 30.0）。
+  thrust_torque_nm: 18.0
 vmc:
   leg_length_kp: 600.0
   leg_length_ki: 100.0

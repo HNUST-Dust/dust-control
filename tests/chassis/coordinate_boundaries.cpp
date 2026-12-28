@@ -152,6 +152,70 @@ void CadGasSpringCompensation() {
     }
 }
 
+void LinearStiffnessGasSpringCompensation(
+    const chassis::ChassisCycleInput& input, chassis::ChassisConfig config) {
+    for (auto side : {chassis::Side::kLeft, chassis::Side::kRight}) {
+        const bool right = side == chassis::Side::kRight;
+        const auto state = chassis::ComputeGasSpringState(
+            input.leg.Get(side),
+            chassis::JointDLinkAngle(input.joint_position.Get(side).d, config),
+            config.length_ag, config.length_gh,
+            config.gas_spring_upper_along_ag,
+            right ? config.gas_spring_right_upper_offset
+                  : config.gas_spring_left_upper_offset,
+            config.gas_spring_lower_distance);
+        assert(state.valid && state.length_m > 0.01);
+
+        // stiffness == 0 matches the constant-force model.
+        const auto baseline =
+            chassis::ConfiguredGasSpringCompensation(side, input, config);
+        auto linear_config = config;
+        const double force =
+            right ? config.gas_spring_right_force : config.gas_spring_left_force;
+        const double stiffness = 2500.0;
+        // Choose L_ref = L_current + 0.02 m so F_eff = force + 50 N.
+        const double ref_length = state.length_m + 0.02;
+        if (right) {
+            linear_config.gas_spring_right_stiffness = stiffness;
+            linear_config.gas_spring_right_reference_length = ref_length;
+        } else {
+            linear_config.gas_spring_left_stiffness = stiffness;
+            linear_config.gas_spring_left_reference_length = ref_length;
+        }
+        chassis::ValidateChassisConfig(linear_config);
+        const auto stiff =
+            chassis::ConfiguredGasSpringCompensation(side, input, linear_config);
+        const double scale = (force + 50.0) / force;
+        Near(stiff.b, baseline.b * scale);
+        Near(stiff.d, baseline.d * scale);
+
+        // Over-extended beyond zero-force point must clamp to zero, never pull.
+        if (right) {
+            linear_config.gas_spring_right_reference_length =
+                std::max(1e-4, state.length_m - 0.1);
+        } else {
+            linear_config.gas_spring_left_reference_length =
+                std::max(1e-4, state.length_m - 0.1);
+        }
+        const auto zeroed =
+            chassis::ConfiguredGasSpringCompensation(side, input, linear_config);
+        Near(zeroed.b, 0.0);
+        Near(zeroed.d, 0.0);
+    }
+
+    // Invalid stiffness/reference combinations must fail config validation.
+    auto bad_ref = config;
+    bad_ref.gas_spring_left_stiffness = 1000.0;
+    bad_ref.gas_spring_left_reference_length = 0.0;
+    bool rejected = false;
+    try {
+        chassis::ValidateChassisConfig(bad_ref);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    assert(rejected);
+}
+
 void OutputBoundary(bool trace, const chassis::ChassisCycleInput& input,
                     chassis::ChassisConfig config) {
     for (double limit : {54.0, 3.0}) {
@@ -269,6 +333,7 @@ int main(int argc, char** argv) {
     config.gas_spring_right_force = 29;
     const auto input = ReadInput(trace, config);
     CadGasSpringCompensation();
+    LinearStiffnessGasSpringCompensation(input, config);
     OutputBoundary(trace, input, config);
     OutputSafetyGates(input, config);
 }

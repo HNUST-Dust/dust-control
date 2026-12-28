@@ -70,7 +70,7 @@ struct ChassisConfig {
     double wheel_reduction = 15.764705882352942;
     double wheel_radius = 0.058;
     double half_wheel_track = 0.215;
-    double robot_mass = 12.054;
+    double robot_mass = 16.631;
     double theta_balance_bias_deg = 5.0;
     // 平衡控制固定使用14状态模型；保留IMU roll方向标定。
     double lqr_roll_sign = 1.0;
@@ -104,6 +104,10 @@ struct ChassisConfig {
     double joint_speed_kp = 4.0;
     double gas_spring_left_force = 300.0;
     double gas_spring_right_force = 300.0;
+    double gas_spring_left_stiffness = 0.0;
+    double gas_spring_right_stiffness = 0.0;
+    double gas_spring_left_reference_length = 0.0;
+    double gas_spring_right_reference_length = 0.0;
     double gas_spring_upper_along_ag = 0.01315673;
     double gas_spring_left_upper_offset = 0.04303371;
     double gas_spring_right_upper_offset = -0.04303371;

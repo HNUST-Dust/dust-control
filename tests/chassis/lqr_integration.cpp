@@ -126,7 +126,7 @@ void Integration() {
     auto out = Warm(controller, input);
     assert(out.lqr.status == c::LqrStatus::kActive);
     Near(out.lqr.blend, 1);
-    Near(out.lqr.requested_vertical_force_n.left, 12.054 * 9.80665 / 2, .05);
+    Near(out.lqr.requested_vertical_force_n.left, 16.631 * 9.80665 / 2, .05);
     // 分项采用控制器实际使用的误差；总和必须还原未限幅请求。
     auto perturbed = input;
     perturbed.pitch += .01;

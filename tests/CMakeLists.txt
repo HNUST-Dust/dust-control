@@ -185,6 +185,9 @@ add_test(NAME chassis.body_motion_estimator COMMAND chassis_body_motion_estimato
 add_test(NAME chassis.motion_diagnostics COMMAND ${Python3_EXECUTABLE}
   "${CMAKE_CURRENT_SOURCE_DIR}/chassis/motion_diagnostics.py")
 
+add_test(NAME chassis.gas_spring_identification COMMAND ${Python3_EXECUTABLE}
+  "${CMAKE_CURRENT_SOURCE_DIR}/chassis/gas_spring_identification.py")
+
 add_executable(gimbal_ui_interface_contracts gimbal_ui_interfaces.cpp)
 target_link_libraries(gimbal_ui_interface_contracts PRIVATE dust_gimbal dust_ui dust_ethercat)
 target_compile_options(gimbal_ui_interface_contracts PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic -Werror)

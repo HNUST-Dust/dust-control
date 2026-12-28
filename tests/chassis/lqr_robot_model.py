@@ -34,7 +34,7 @@ class RobotModelTests(unittest.TestCase):
     def test_dimensions_physics_and_symmetry(self):
         robot = dynamics.RobotParameters()
         total_mass = robot.body_mass_kg+2*robot.leg_mass_each_kg+2*robot.wheel_mass_each_kg
-        self.assertAlmostEqual(total_mass, 12.054)
+        self.assertAlmostEqual(total_mass, 16.631)
         for m, sample in zip(self.models, self.samples):
             a, b = np.array(m["A"]), np.array(m["B"])
             old_a, old_b = dynamics.derive_model(sample)
@@ -45,7 +45,7 @@ class RobotModelTests(unittest.TestCase):
             self.assertLess(m["heave_effective_mass_kg"], total_mass)
             self.assertAlmostEqual(b[11, 4], -b[11, 5])
             self.assertAlmostEqual(b[13, 4], b[13, 5])
-            self.assertLess(a[11, 10], 0)  # 原模型 d<0：机体 COM 在髋部下方。
+            self.assertGreater(a[11, 10], 0)  # 新机体 d>0：机体 COM 在髋部上方。
             self.assertAlmostEqual(sum(m["operating_input"][4:]), total_mass*robot.gravity_m_s2)
             self.assertAlmostEqual(m["operating_state"][12], robot.wheel_radius_m+sample["leg_length_m"])
             # 直接由 CSV 有限差分检查竖直总动量对髋高速度的增益。

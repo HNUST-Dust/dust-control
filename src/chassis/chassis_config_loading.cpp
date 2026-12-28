@@ -35,7 +35,11 @@ ChassisConfig LoadChassisConfig(const std::string& file) {
                  {"left_spring_force_n", "left_spring_upper_offset_m",
                   "right_spring_force_n", "right_spring_upper_offset_m",
                   "spring_lower_distance_m"},
-                 {"spring_upper_along_ag_m"});
+                 {"spring_upper_along_ag_m",
+                  "left_spring_stiffness_n_per_m",
+                  "right_spring_stiffness_n_per_m",
+                  "left_spring_reference_length_m",
+                  "right_spring_reference_length_m"});
     ValidateKeys(root["support_force_estimator"], {"wheel_mass_kg"});
     ValidateKeys(root["flight"], {"airborne_push_force_n"},
                  {"liftoff_min_leg_length_m", "liftoff_max_leg_length_m",
@@ -188,6 +192,20 @@ ChassisConfig LoadChassisConfig(const std::string& file) {
         root["gas_spring"]["left_spring_force_n"].as<double>();
     config.gas_spring_right_force =
         root["gas_spring"]["right_spring_force_n"].as<double>();
+    if (const auto k = root["gas_spring"]["left_spring_stiffness_n_per_m"]) {
+        config.gas_spring_left_stiffness = k.as<double>();
+    }
+    if (const auto k = root["gas_spring"]["right_spring_stiffness_n_per_m"]) {
+        config.gas_spring_right_stiffness = k.as<double>();
+    }
+    if (const auto ref =
+            root["gas_spring"]["left_spring_reference_length_m"]) {
+        config.gas_spring_left_reference_length = ref.as<double>();
+    }
+    if (const auto ref =
+            root["gas_spring"]["right_spring_reference_length_m"]) {
+        config.gas_spring_right_reference_length = ref.as<double>();
+    }
     // 旧配置把上铰点约束在过 A 的法线上，保留其几何。
     if (const auto upper_along_ag = root["gas_spring"]["spring_upper_along_ag_m"]) {
         config.gas_spring_upper_along_ag = upper_along_ag.as<double>();
