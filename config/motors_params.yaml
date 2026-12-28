@@ -1,8 +1,8 @@
 schema_version: 5
 motors:
 - name: left_wheel
-  adapter: base
-  bus: 3
+  adapter: adapter2
+  bus: 1
   protocol: dji
   command_id: 512
   feedback_ids:
@@ -11,24 +11,24 @@ motors:
   command_sign: -1.0
   freshness_deadline_us: 3000
 - name: left_joint_b
-  adapter: base
-  bus: 3
+  adapter: adapter2
+  bus: 1
   protocol: dm
   command_id: 0
   feedback_ids:
   - 16
   freshness_deadline_us: 3000
 - name: left_joint_d
-  adapter: base
-  bus: 3
+  adapter: adapter2
+  bus: 1
   protocol: dm
   command_id: 3
   feedback_ids:
   - 19
   freshness_deadline_us: 3000
 - name: right_wheel
-  adapter: base
-  bus: 2
+  adapter: adapter2
+  bus: 3
   protocol: dji
   command_id: 512
   feedback_ids:
@@ -37,16 +37,16 @@ motors:
   command_sign: 1.0
   freshness_deadline_us: 3000
 - name: right_joint_b
-  adapter: base
-  bus: 2
+  adapter: adapter2
+  bus: 3
   protocol: dm
   command_id: 1
   feedback_ids:
   - 17
   freshness_deadline_us: 3000
 - name: right_joint_d
-  adapter: base
-  bus: 2
+  adapter: adapter2
+  bus: 3
   protocol: dm
   command_id: 2
   feedback_ids:

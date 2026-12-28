@@ -69,14 +69,14 @@ class IghTransport final : public Transport {
                 Check(ecrt_slave_config_sdo32(slave.config, 0x2100, 3, 20000) ==
                           0,
                       "Cannot queue slave command watchdog SDO");
-                // 固件启动对象的固定值由当前 schema 生成，保持原启动字节。
+                // 固件启动对象的 0x2100:4..22 参数按适配器协议布局生成。
                 unsigned subindex = 4;
-                for (const auto value : pdo::kStartupValues) {
+                for (const auto value : board.layout.startup_values) {
                     Check(ecrt_slave_config_sdo32(slave.config, 0x2100,
                                                   subindex++, value) == 0,
-                          "Cannot queue DTG1 startup SDO");
+                          "Cannot queue adapter startup SDO");
                 }
-                // SSC 未显式收到同步方式时会自动选 SM Sync；首版网关仅支持
+                // SSC 未显式收到同步方式时会自动选 SM Sync；网关仅支持
                 // FreeRun。
                 Check(
                     ecrt_slave_config_sdo16(slave.config, 0x1c32, 1, 0) == 0 &&

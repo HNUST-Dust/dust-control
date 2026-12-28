@@ -11,9 +11,11 @@
 namespace dust_control::ethercat {
 EthercatMaster::EthercatMaster(PdoConfig config,
                                concurrency::ThreadOptions thread,
-                               std::unique_ptr<Transport> transport)
+                               std::unique_ptr<Transport> transport,
+                               uint32_t max_consecutive_incomplete)
     : config_(std::move(config)),
       thread_options_(thread),
+      max_consecutive_incomplete_(std::max<uint32_t>(1U, max_consecutive_incomplete)),
       transport_(std::move(transport)) {
     concurrency::ValidateThreadOptions(thread_options_);
     const auto layout = BuildPdoLayout(config_);
@@ -87,7 +89,9 @@ void EthercatMaster::Fail(const std::string& reason) {
 }
 namespace {
 constexpr uint64_t kHandshakeTimeoutNs = 5'000'000'000ULL;
-constexpr uint64_t kStablePdoNs = 20'000'000ULL;
+// Keep below the slave's 20 ms UART offer timeout so frames captured during OP
+// stabilization never expire before the first Active command arrives.
+constexpr uint64_t kStablePdoNs = 8'000'000ULL;
 constexpr unsigned kMaxReconnectAttempts = 3;
 }
 
@@ -108,6 +112,7 @@ bool EthercatMaster::Exchange(uint64_t nonce, bool reconnecting,
     const auto start = realtime::MonotonicTimeNs();
     auto release = start;
     uint64_t stable_since = 0;
+    uint32_t consecutive_incomplete = 0;
     const uint64_t period_ns = uint64_t(config_.cycle_time_us) * 1000;
     while (!stop_ && !failed_) {
         release += period_ns;
@@ -140,12 +145,20 @@ bool EthercatMaster::Exchange(uint64_t nonce, bool reconnecting,
                 if (!board.operational) nonoperational |= uint32_t{1} << i;
             }
         }
-        if (!pdo_good && ready_) {
-            statistics.last_incomplete_mask = incomplete;
-            statistics.last_nonoperational_mask = nonoperational;
-            statistics.last_loss_ns = now;
-            ++statistics.pdo_loss_events;
-            return false;
+        if (pdo_good) {
+            consecutive_incomplete = 0;
+        } else if (ready_) {
+            if (nonoperational == 0U &&
+                ++consecutive_incomplete < max_consecutive_incomplete_) {
+                ++statistics.transient_incomplete_cycles;
+                statistics_.Publish(statistics);
+            } else {
+                statistics.last_incomplete_mask = incomplete;
+                statistics.last_nonoperational_mask = nonoperational;
+                statistics.last_loss_ns = now;
+                ++statistics.pdo_loss_events;
+                return false;
+            }
         }
         bool all_active = pdo_good, all_discovered = pdo_good;
         // Never publish part of a multi-adapter cycle after a domain loss.

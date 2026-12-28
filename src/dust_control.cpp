@@ -4,9 +4,127 @@
 #include <algorithm>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 
 namespace dust_control::app {
+namespace {
+
+bool CopyAuxFeedback(const host::EthercatSession* session, uint8_t bus,
+                     uint16_t id, gimbal::RawCanFrame& out) {
+    if (!session) {
+        return false;
+    }
+    const auto snapshot = session->aux_can_feedback();
+    for (size_t i = 0; i < snapshot.count && i < snapshot.frames.size(); ++i) {
+        const auto& frame = snapshot.frames[i];
+        if (frame.valid && frame.bus == bus && frame.id == id) {
+            out.bus = frame.bus;
+            out.id = frame.id;
+            out.bytes = frame.bytes;
+            out.sample_us = frame.sample_us;
+            out.sequence = frame.sequence;
+            out.valid = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+class EthercatGimbalCanPort final : public gimbal::GimbalCanPort {
+   public:
+    EthercatGimbalCanPort(host::EthercatSession* dta1,
+                          host::EthercatSession* dta2)
+        : dta1_(dta1), dta2_(dta2) {}
+    bool ReadPitchFeedback(gimbal::RawCanFrame& out) const override {
+        return CopyAuxFeedback(dta1_, 0, 0x014, out);
+    }
+    bool ReadYawFeedback(gimbal::RawCanFrame& out) const override {
+        return CopyAuxFeedback(dta2_, 2, 0x015, out);
+    }
+    bool ReadFrictionLeftFeedback(gimbal::RawCanFrame& out) const override {
+        return CopyAuxFeedback(dta1_, 0, 0x201, out);
+    }
+    bool ReadFrictionRightFeedback(gimbal::RawCanFrame& out) const override {
+        return CopyAuxFeedback(dta1_, 0, 0x202, out);
+    }
+    bool ReadFeederFeedback(gimbal::RawCanFrame& out) const override {
+        return CopyAuxFeedback(dta2_, 2, 0x201, out);
+    }
+    bool SendPitchCommand(const std::array<uint8_t, 8>& bytes,
+                          uint64_t now_ns) override {
+        return dta1_ && dta1_->SetAuxCanCommand(0, 0x004, bytes, now_ns);
+    }
+    bool SendYawCommand(const std::array<uint8_t, 8>& bytes,
+                        uint64_t now_ns) override {
+        return dta2_ && dta2_->SetAuxCanCommand(2, 0x005, bytes, now_ns);
+    }
+    bool SendFrictionCommand(const std::array<uint8_t, 8>& bytes,
+                             uint64_t now_ns) override {
+        return dta1_ && dta1_->SetAuxCanCommand(0, 0x200, bytes, now_ns);
+    }
+    bool SendFeederCommand(const std::array<uint8_t, 8>& bytes,
+                           uint64_t now_ns) override {
+        return dta2_ && dta2_->SetAuxCanCommand(2, 0x200, bytes, now_ns);
+    }
+    void ClearCommands() override {
+        if (dta1_) {
+            dta1_->ClearAuxCanCommands();
+        }
+        if (dta2_) {
+            dta2_->ClearAuxCanCommands();
+        }
+    }
+
+   private:
+    host::EthercatSession* dta1_ = nullptr;
+    host::EthercatSession* dta2_ = nullptr;
+};
+
+class EthercatVt03Port final : public ui::Vt03Port {
+   public:
+    explicit EthercatVt03Port(host::EthercatSession* dta1) : dta1_(dta1) {}
+    bool TakeRx(ui::Vt03Frame& out) override {
+        if (!dta1_) {
+            return false;
+        }
+        host::Vt03Packet pkt{};
+        if (!dta1_->TakeVt03Rx(pkt)) {
+            return false;
+        }
+        out.sequence = pkt.sequence;
+        out.capture_us = pkt.capture_us;
+        out.receive_us = pkt.receive_us;
+        out.length = pkt.length;
+        out.discontinuity = pkt.discontinuity;
+        out.data = pkt.data;
+        return true;
+    }
+    bool QueueTx(std::span<const uint8_t> bytes) override {
+        return dta1_ && dta1_->QueueVt03Tx(bytes);
+    }
+    ui::Vt03LinkState ReadTxStatus() const override {
+        ui::Vt03LinkState out{};
+        if (!dta1_) {
+            return out;
+        }
+        const auto st = dta1_->vt03_tx_state();
+        out.tx_pending = st.queued;
+        out.tx_acked_sequence = st.acked_sequence;
+        out.tx_completed = st.completed;
+        out.tx_dropped = st.dropped;
+        out.slave_queue_full = st.slave_queue_full;
+        out.slave_busy = st.slave_busy;
+        out.connected = true;
+        return out;
+    }
+
+   private:
+    host::EthercatSession* dta1_ = nullptr;
+};
+
+}  // namespace
+
 DustControl::DustControl(const std::string& config_directory)
     : DustControl(
           LoadDustControlConfig(
@@ -47,9 +165,12 @@ DustControl::DustControl(DustControlConfig config,
                                                   chassis_motors_, owner));
             }
         }
-        if (!motor_configs_.contains(config_.chassis.adapter)) {
+        const auto imu_adapter = !config_.chassis.imu_adapter.empty()
+                                     ? config_.chassis.imu_adapter
+                                     : config_.chassis.adapter;
+        if (!motor_configs_.contains(imu_adapter)) {
             throw std::invalid_argument(
-                "Chassis sensor adapter requires a real CAN producer");
+                "Chassis IMU adapter requires a real CAN producer");
         }
     }
     if (!directory.empty()) {
@@ -91,7 +212,8 @@ void DustControl::CreateAdapters() {
     }
     auto thread = config_.ethercat_thread;
     thread.realtime = config_.execution.realtime;
-    master_ = std::make_unique<ethercat::EthercatMaster>(config_.pdo, thread);
+    master_ = std::make_unique<ethercat::EthercatMaster>(
+        config_.pdo, thread, ethercat::CreateIghTransport(), 8U);
     const auto layout = ethercat::BuildPdoLayout(config_.pdo);
     for (const auto& [name, adapter] : config_.pdo.adapters) {
         (void)adapter;
@@ -114,8 +236,16 @@ void DustControl::CreateChassis() {
         control.enable_output = config_.execution.enable_output;
         control.startup_ready = &startup_ready_;
         chassis::ChassisDevices devices;
-        if (auto* bus = SessionFor(config_.chassis.adapter)) {
+        const auto remote_adapter = !config_.chassis.remote_adapter.empty()
+                                        ? config_.chassis.remote_adapter
+                                        : config_.chassis.adapter;
+        const auto imu_adapter = !config_.chassis.imu_adapter.empty()
+                                     ? config_.chassis.imu_adapter
+                                     : config_.chassis.adapter;
+        if (auto* bus = SessionFor(remote_adapter)) {
             devices.remote = &bus->wfly_sbus_decoder();
+        }
+        if (auto* bus = SessionFor(imu_adapter)) {
             devices.imu = &bus->hi91_imu();
         }
         for (const auto& [name, config] : motor_configs_) {
@@ -138,19 +268,73 @@ void DustControl::CreateChassis() {
 }
 
 void DustControl::CreateGimbal() {
-    if (config_.gimbal.enabled) {
-        auto thread = config_.gimbal.thread;
-        thread.realtime = config_.execution.realtime;
-        gimbal_ = std::make_unique<gimbal::GimbalRuntime>(thread);
+    if (!config_.gimbal.enabled) {
+        return;
     }
+    gimbal::GimbalRuntimeOptions options;
+    options.thread = config_.gimbal.thread;
+    options.thread.realtime = config_.execution.realtime;
+    options.enable_output = config_.execution.enable_output;
+    options.startup_ready = &startup_ready_;
+
+    host::EthercatSession* dta1 = nullptr;
+    host::EthercatSession* dta2 = nullptr;
+    if (auto* bound = SessionFor(config_.gimbal.adapter);
+        bound && bound->protocol() == ethercat::AdapterProtocol::kDta1) {
+        dta1 = bound;
+    }
+    for (auto& [name, entry] : adapters_) {
+        (void)name;
+        if (!dta1 &&
+            entry.session->protocol() == ethercat::AdapterProtocol::kDta1) {
+            dta1 = entry.session.get();
+        }
+        if (!dta2 &&
+            entry.session->protocol() == ethercat::AdapterProtocol::kDta2) {
+            dta2 = entry.session.get();
+        }
+    }
+
+    gimbal::GimbalDevices devices;
+    if (!config_.execution.simulate && !config_.gimbal.imu_device.empty()) {
+        // Pin HI91 serial reader to CPU 5 (Core 1, same physical core as xHCI IRQ 147,
+        // isolated from EtherCAT on Core 3 = CPU 3/7).
+        gimbal_imu_reader_ = std::make_unique<devices::Hi91SerialReader>(
+            config_.gimbal.imu_device, config_.gimbal.imu_baud, 5);
+        if (gimbal_imu_reader_->Start()) {
+            devices.gimbal_imu = &gimbal_imu_reader_->imu();
+            std::cout << "Gimbal HI91 IMU ready: " << config_.gimbal.imu_device
+                      << " @" << config_.gimbal.imu_baud << std::endl;
+        } else {
+            std::cerr << "Warning: gimbal HI91 IMU unavailable ("
+                      << gimbal_imu_reader_->error()
+                      << "); pitch/yaw LQI will remain disabled" << std::endl;
+            gimbal_imu_reader_.reset();
+        }
+    }
+    if (dta1 || dta2) {
+        devices.can_port = std::make_shared<EthercatGimbalCanPort>(dta1, dta2);
+        if (dta1) {
+            devices.onboard_imu = &dta1->onboard_imu();
+            devices.remote = &dta1->wfly_sbus_decoder();
+        }
+    }
+    gimbal_ = std::make_unique<gimbal::GimbalRuntime>(options,
+                                                      std::move(devices));
 }
 
 void DustControl::CreateUi() {
-    if (config_.ui.enabled) {
-        auto thread = config_.ui.thread;
-        thread.realtime = config_.execution.realtime;
-        ui_ = std::make_unique<ui::UiRuntime>(thread);
+    if (!config_.ui.enabled) {
+        return;
     }
+    auto thread = config_.ui.thread;
+    thread.realtime = config_.execution.realtime;
+    std::shared_ptr<ui::Vt03Port> vt03_port;
+    if (auto* bus = SessionFor(config_.ui.adapter);
+        bus && bus->protocol() == ethercat::AdapterProtocol::kDta1) {
+        vt03_port = std::make_shared<EthercatVt03Port>(bus);
+    }
+    ui_ = std::make_unique<ui::UiRuntime>(thread, std::move(vt03_port));
 }
 
 void DustControl::StartAdapters() {
@@ -190,6 +374,9 @@ void DustControl::Stop() {
     }
     if (gimbal_) {
         gimbal_->Stop();
+    }
+    if (gimbal_imu_reader_) {
+        gimbal_imu_reader_->Stop();
     }
     if (ui_) {
         ui_->Stop();

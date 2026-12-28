@@ -19,24 +19,75 @@ concurrency::ThreadOptions ReadThread(const YAML::Node& node) {
     concurrency::ValidateThreadOptions(options);
     return options;
 }
+std::string OptionalAdapterName(const YAML::Node& node) {
+    return node.IsNull() ? "" : node.as<std::string>();
+}
 ModuleConfig ReadModule(const YAML::Node& node, bool chassis = false) {
-    const std::string adapter_key = chassis ? "sensor_adapter" : "adapter";
-    yaml_validation::ValidateKeys(node, {"enabled", adapter_key, "thread"});
     ModuleConfig config;
+    if (chassis) {
+        if (node["sensor_adapter"]) {
+            yaml_validation::ValidateKeys(
+                node, {"enabled", "sensor_adapter", "thread"});
+            config.enabled = node["enabled"].as<bool>();
+            config.adapter = OptionalAdapterName(node["sensor_adapter"]);
+            config.remote_adapter = config.adapter;
+            config.imu_adapter = config.adapter;
+        } else {
+            yaml_validation::ValidateKeys(
+                node, {"enabled", "remote_adapter", "imu_adapter", "thread"});
+            config.enabled = node["enabled"].as<bool>();
+            config.remote_adapter = OptionalAdapterName(node["remote_adapter"]);
+            config.imu_adapter = OptionalAdapterName(node["imu_adapter"]);
+            config.adapter = config.imu_adapter;
+        }
+        config.thread = ReadThread(node["thread"]);
+        return config;
+    }
+    if (node["imu_device"] && node["imu_baud"]) {
+        yaml_validation::ValidateKeys(
+            node, {"enabled", "adapter", "thread", "imu_device", "imu_baud"});
+    } else if (node["imu_device"]) {
+        yaml_validation::ValidateKeys(
+            node, {"enabled", "adapter", "thread", "imu_device"});
+    } else if (node["imu_baud"]) {
+        yaml_validation::ValidateKeys(
+            node, {"enabled", "adapter", "thread", "imu_baud"});
+    } else {
+        yaml_validation::ValidateKeys(node, {"enabled", "adapter", "thread"});
+    }
     config.enabled = node["enabled"].as<bool>();
-    config.adapter =
-        node[adapter_key].IsNull() ? "" : node[adapter_key].as<std::string>();
+    config.adapter = OptionalAdapterName(node["adapter"]);
+    if (node["imu_device"] && !node["imu_device"].IsNull()) {
+        config.imu_device = node["imu_device"].as<std::string>();
+    }
+    if (node["imu_baud"] && !node["imu_baud"].IsNull()) {
+        config.imu_baud = static_cast<uint32_t>(
+            yaml_validation::ParseUnsignedInteger(node["imu_baud"], 4000000));
+    }
     config.thread = ReadThread(node["thread"]);
     return config;
+}
+ethercat::AdapterProtocol ParseProtocol(const std::string& protocol) {
+    if (protocol == "dtg1") {
+        return ethercat::AdapterProtocol::kDtg1;
+    }
+    if (protocol == "dta1") {
+        return ethercat::AdapterProtocol::kDta1;
+    }
+    if (protocol == "dta2") {
+        return ethercat::AdapterProtocol::kDta2;
+    }
+    throw std::invalid_argument("Unsupported adapter protocol: " + protocol);
 }
 }  // namespace
 void ValidateDustControlConfig(const DustControlConfig& config) {
     if (config.execution.simulate && config.execution.enable_output) {
         throw std::invalid_argument("Simulation cannot enable real outputs");
     }
-    if (config.execution.enable_output && !config.chassis.enabled) {
+    if (config.execution.enable_output && !config.chassis.enabled &&
+        !config.gimbal.enabled) {
         throw std::invalid_argument(
-            "Output requested without a chassis controller");
+            "Output requested without a chassis or gimbal controller");
     }
     if (!config.chassis.enabled && !config.gimbal.enabled &&
         !config.ui.enabled) {
@@ -46,14 +97,23 @@ void ValidateDustControlConfig(const DustControlConfig& config) {
     concurrency::ValidateThreadOptions(config.ethercat_thread);
     for (const auto* module : {&config.chassis, &config.gimbal, &config.ui}) {
         concurrency::ValidateThreadOptions(module->thread);
-        if (!module->adapter.empty() &&
-            !config.pdo.adapters.contains(module->adapter)) {
-            throw std::invalid_argument("Unknown module adapter: " +
-                                        module->adapter);
+        for (const auto& name :
+             {module->adapter, module->remote_adapter, module->imu_adapter}) {
+            if (!name.empty() && !config.pdo.adapters.contains(name)) {
+                throw std::invalid_argument("Unknown module adapter: " + name);
+            }
         }
     }
-    if (config.chassis.enabled && config.chassis.adapter.empty()) {
-        throw std::invalid_argument("Chassis requires an adapter binding");
+    const auto remote_adapter = !config.chassis.remote_adapter.empty()
+                                    ? config.chassis.remote_adapter
+                                    : config.chassis.adapter;
+    const auto imu_adapter = !config.chassis.imu_adapter.empty()
+                                 ? config.chassis.imu_adapter
+                                 : config.chassis.adapter;
+    if (config.chassis.enabled &&
+        (remote_adapter.empty() || imu_adapter.empty())) {
+        throw std::invalid_argument(
+            "Chassis requires remote and IMU adapter bindings");
     }
     if (config.chassis.enabled && config.motors_file.empty()) {
         throw std::invalid_argument("Chassis requires a motors file");
@@ -106,10 +166,8 @@ DustControlConfig LoadDustControlConfig(const std::string& file) {
         const auto node = entry.second;
         yaml_validation::ValidateKeys(node, {"alias", "position", "vendor_id",
                                              "product_code", "protocol"});
-        if (node["protocol"].as<std::string>() != "dtg1") {
-            throw std::invalid_argument("Only the DTG1 protocol is supported");
-        }
         ethercat::AdapterPdoConfig pdo_adapter;
+        pdo_adapter.protocol = ParseProtocol(node["protocol"].as<std::string>());
         pdo_adapter.alias = static_cast<uint16_t>(
             yaml_validation::ParseUnsignedInteger(node["alias"], 65535));
         pdo_adapter.position = static_cast<uint16_t>(

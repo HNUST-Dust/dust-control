@@ -24,16 +24,42 @@ with tempfile.TemporaryDirectory() as temporary:
         assert result.returncode == (0 if valid else 1), (result.stdout, result.stderr)
 
     run(valid=True)
+
+    # Legacy single-adapter DTG1 configuration remains supported.
+    def legacy_dtg1(d):
+        d['dust_control.yaml']['adapters'] = {
+            'base': {
+                'protocol': 'dtg1',
+                'alias': 0,
+                'position': 0,
+                'vendor_id': 3415,
+                'product_code': 1146372913,
+            }
+        }
+        d['dust_control.yaml']['modules']['chassis'] = {
+            'enabled': True,
+            'sensor_adapter': 'base',
+            'thread': {'cpu': 2, 'priority': 70},
+        }
+        d['dust_control.yaml']['modules']['gimbal']['adapter'] = None
+        d['dust_control.yaml']['modules']['ui']['adapter'] = 'base'
+        for m in d['motors_params.yaml']['motors']:
+            m['adapter'] = 'base'
+            m['bus'] = 3 if m['name'].startswith('left_') else 2
+    run(legacy_dtg1, valid=True)
+
     run(lambda d: d['dust_control.yaml'].__setitem__('schema_version', 2))
-    run(lambda d: d['dust_control.yaml']['adapters']['base'].__setitem__('serial', 'old-usb'))
+    run(lambda d: d['dust_control.yaml']['adapters']['adapter1'].__setitem__('serial', 'old-usb'))
     run(lambda d: d['dust_control.yaml']['ethercat'].__setitem__('master_index', 256))
     run(lambda d: d['dust_control.yaml']['ethercat']['thread'].__setitem__('priority', 100))
-    run(lambda d: d['dust_control.yaml']['modules']['chassis'].__setitem__('sensor_adapter', 'absent'))
-    run(lambda d: d['dust_control.yaml']['adapters']['base'].__setitem__('protocol', 'generic'))
-    run(lambda d: d['dust_control.yaml']['adapters']['base'].__setitem__('strict_hi91_crc', True))
+    run(lambda d: d['dust_control.yaml']['modules']['chassis'].__setitem__('remote_adapter', 'absent'))
+    run(lambda d: d['dust_control.yaml']['modules']['chassis'].__setitem__('imu_adapter', 'absent'))
+    run(lambda d: d['dust_control.yaml']['modules']['chassis'].__setitem__('sensor_adapter', 'adapter2'))
+    run(lambda d: d['dust_control.yaml']['adapters']['adapter1'].__setitem__('protocol', 'generic'))
+    run(lambda d: d['dust_control.yaml']['adapters']['adapter1'].__setitem__('strict_hi91_crc', True))
     run(lambda d: d['dust_control.yaml']['ethercat'].__setitem__('cycle_time_us', 1000))
     run(lambda d: d['dust_control.yaml'].__setitem__('schema_version', 3))
-    run(lambda d: d['dust_control.yaml']['adapters']['base'].pop('vendor_id'))
+    run(lambda d: d['dust_control.yaml']['adapters']['adapter1'].pop('vendor_id'))
     run(lambda d: d['motors_params.yaml']['motors'][0].__setitem__('adapter', 'absent'))
     run(lambda d: d['motors_params.yaml']['motors'][0].__setitem__('freshness_deadline_us', 0))
     run(lambda d: d['sensors_params.yaml']['hi91'].__setitem__('freshness_deadline_us', 0))

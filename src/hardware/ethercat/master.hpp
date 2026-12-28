@@ -12,6 +12,7 @@ enum class ConnectionState : uint8_t { kStarting, kOnline, kReconnecting, kFaile
 struct MasterStatistics {
     uint64_t cycles = 0, missed_periods = 0, max_lateness_ns = 0;
     uint64_t pdo_loss_events = 0, reconnect_attempts = 0, reconnect_successes = 0;
+    uint64_t transient_incomplete_cycles = 0;
     uint64_t last_loss_ns = 0, last_recovery_duration_ns = 0;
     uint32_t last_incomplete_mask = 0, last_nonoperational_mask = 0;
     ConnectionState connection = ConnectionState::kStarting;
@@ -19,7 +20,8 @@ struct MasterStatistics {
 class EthercatMaster {
    public:
     EthercatMaster(PdoConfig config, concurrency::ThreadOptions thread,
-                   std::unique_ptr<Transport> transport = CreateIghTransport());
+                   std::unique_ptr<Transport> transport = CreateIghTransport(),
+                   uint32_t max_consecutive_incomplete = 1U);
     ~EthercatMaster();
     void Attach(const std::string& name, host::EthercatSession& session);
     bool Start();
@@ -44,6 +46,7 @@ class EthercatMaster {
     bool WaitForRetry(unsigned attempt);
     const PdoConfig config_;
     const concurrency::ThreadOptions thread_options_;
+    const uint32_t max_consecutive_incomplete_ = 1U;
     std::unique_ptr<Transport> transport_;
     std::map<std::string, host::EthercatSession*> sessions_;
     std::vector<BoardImage> boards_;

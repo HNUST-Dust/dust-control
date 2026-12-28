@@ -11,6 +11,7 @@
 #include "wfly_sbus_protocol.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace dust_control::protocols {
 
@@ -90,6 +91,7 @@ namespace {
 // 当前 WFLY 遥控器的固定标定，开关阈值独立于摇杆归一化。
 constexpr float kSbusMid = 1024.0F;
 constexpr float kSbusScale = 670.0F;
+constexpr float kStickTriggerThreshold = 0.5F;
 constexpr uint16_t kSwitchLowMidThreshold = 689;
 constexpr uint16_t kSwitchMidHighThreshold = 1359;
 constexpr uint64_t kFrameLostTimeoutUs = 1000000;
@@ -178,21 +180,34 @@ void WflySbusDecoder::DecodeFrame(uint64_t receive_us) {
         remote.robot_enable = (ch4 != 0 || ch5 != 0);
         remote.run = remote.robot_enable;
         if (remote.robot_enable) {
-            remote.chassis_x = normalized(decoded.msg[2]);
-            remote.chassis_rotate = normalized(decoded.msg[3]);
-            if (ch4 == 0) {
-                remote.yaw_angle = normalized(decoded.msg[0]);
-                remote.pitch_angle = normalized(decoded.msg[1]);
+            if (ch4 == 1 && ch5 == 1) {
+                // (ch4==1, ch5==1) 专用作摩擦轮与拨盘控制档位：屏蔽底盘摇杆。
+                const float ch3 = normalized(decoded.msg[3]);
+                const float ch0 = normalized(decoded.msg[0]);
+                remote.friction_wheel = std::abs(ch3) >= kStickTriggerThreshold;
+                remote.friction_speed = remote.friction_wheel ? 1.0F : 0.0F;
+                if (ch0 >= kStickTriggerThreshold) {
+                    remote.plucker = 1.0F;
+                } else if (ch0 <= -kStickTriggerThreshold) {
+                    remote.plucker = -1.0F;
+                }
+            } else {
+                remote.chassis_x = normalized(decoded.msg[2]);
+                remote.chassis_rotate = normalized(decoded.msg[3]);
+                if (ch4 == 0) {
+                    remote.yaw_angle = normalized(decoded.msg[0]);
+                    remote.pitch_angle = normalized(decoded.msg[1]);
+                }
+                if (ch4 == 1) {
+                    remote.leg_length_delta = normalized(decoded.msg[1]);
+                    remote.leg_length = remote.leg_length_delta;
+                }
+                if (ch4 == 2) {
+                    remote.chassis_x = remote.chassis_rotate = 0;
+                    remote.climb_stairs = true;
+                }
+                remote.jump = ch5 == 2;
             }
-            if (ch4 == 1) {
-                remote.leg_length_delta = normalized(decoded.msg[1]);
-                remote.leg_length = remote.leg_length_delta;
-            }
-            if (ch4 == 2) {
-                remote.chassis_x = remote.chassis_rotate = 0;
-                remote.climb_stairs = true;
-            }
-            remote.jump = ch5 == 2;
         }
     }
     remote.sequence = ++sequence_;

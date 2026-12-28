@@ -25,20 +25,23 @@ std::optional<devices::CanTransmitBatch> MotorCommandEncoder::Encode(
 bool EthercatTransmitter::ConfigureCan(std::span<const CanCommandGroup> groups,
                                        uint64_t timeout_ns) {
     const std::lock_guard lock(mutex_);
+    const auto routes = ethercat::profiles::ChassisTxRoutesFor(protocol_);
     if (started_ || registration_closed_ || registered_ ||
-        groups.size() != groups_.size() || !timeout_ns ||
-        timeout_ns > kCommandTimeoutUs * 1000ULL) {
+        groups.size() != routes.size() || groups.size() > groups_.size() ||
+        !timeout_ns || timeout_ns > kCommandTimeoutUs * 1000ULL) {
         return false;
     }
-    for (const auto& route : ethercat::pdo::kRoutes) {
+    for (const auto& route : routes) {
         if (std::count(groups.begin(), groups.end(),
                        CanCommandGroup{route.bus, route.command}) != 1) {
             return false;
         }
     }
     std::copy(groups.begin(), groups.end(), groups_.begin());
+    expected_count_ = groups.size();
     timeout_ns_ = timeout_ns;
     registered_ = true;
+    registered_atomic_.store(true);
     return true;
 }
 void EthercatTransmitter::SealRegistration() {
@@ -83,13 +86,14 @@ bool EthercatTransmitter::SubmitCan(std::span<const devices::CanFrame> frames,
     // Activate/Suspend can advance the deadline while this producer waits for
     // the lock. Sample now afterwards to avoid unsigned time underflow.
     const auto now = realtime::MonotonicTimeNs();
-    if (!healthy() || !registered_ || frames.size() != groups_.size() ||
+    if (!healthy() || !registered_ || frames.size() != expected_count_ ||
         !sequence || sequence <= sequence_ || generated_ns > now ||
         now - generated_ns >= timeout_ns_ ||
         now - (sequence_ ? generated_ns_ : started_ns_) >= timeout_ns_) {
         return false;
     }
-    for (const auto& group : groups_) {
+    for (size_t i = 0; i < expected_count_; ++i) {
+        const auto& group = groups_[i];
         if (std::count_if(frames.begin(), frames.end(), [&](const auto& frame) {
                 return frame.bus == group.bus && frame.id == group.id;
             }) != 1) {

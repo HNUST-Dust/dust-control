@@ -35,8 +35,8 @@ struct View {
     uint8_t sequence;
     Payload payload;
 };
-inline bool Decode(Direction direction, const uint8_t* data, size_t size,
-                   View& view) {
+inline bool DecodeSlot(Direction direction, const uint8_t* data, size_t size,
+                       size_t max_slots, View& view) {
     if (!data || size != kBytes) {
         return false;
     }
@@ -46,26 +46,34 @@ inline bool Decode(Direction direction, const uint8_t* data, size_t size,
         direction == Direction::Rx
             ? type == Type::Discover || type == Type::Arm || type == Type::Stop
             : type == Type::Ready || type == Type::Status;
-    if (motor >= kRoutes.size() && !control) {
+    if (motor >= max_slots && !control) {
         return false;
     }
     view = {type, data[1], {}};
     std::copy_n(data + 2, kPayloadBytes, view.payload.begin());
     return true;
 }
+inline bool Decode(Direction direction, const uint8_t* data, size_t size,
+                   View& view) {
+    return DecodeSlot(direction, data, size, kRoutes.size(), view);
+}
 inline Record Encode(Type type, uint8_t sequence, const Payload& payload) {
     Record record{uint8_t(type), sequence};
     std::copy(payload.begin(), payload.end(), record.begin() + 2);
     return record;
 }
-inline bool EncodeMotor(Device device, uint8_t sequence, const Payload& payload,
-                        Record& record) {
-    if (size_t(device) >= kRoutes.size()) {
+inline bool EncodeSlot(size_t slot, uint8_t sequence, const Payload& payload,
+                       Record& record, size_t max_slots = 16) {
+    if (slot >= max_slots) {
         return false;
     }
-    record = Encode(Type(unsigned(Type::MotorFirst) + unsigned(device)),
-                    sequence, payload);
+    record = Encode(Type(unsigned(Type::MotorFirst) + unsigned(slot)), sequence,
+                    payload);
     return true;
+}
+inline bool EncodeMotor(Device device, uint8_t sequence, const Payload& payload,
+                        Record& record) {
+    return EncodeSlot(size_t(device), sequence, payload, record, kRoutes.size());
 }
 inline bool DecodeMotorBatch(const uint8_t* data, size_t size,
                              uint8_t& sequence) {

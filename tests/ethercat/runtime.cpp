@@ -257,6 +257,73 @@ void MasterLifecycle(unsigned count, unsigned fault) {
     }
     assert(rejected);
 }
+void TransientIncompleteTolerance() {
+    // Verify consecutive incomplete tolerance: 3 transient cycles do NOT reconnect,
+    // while 8 consecutive incomplete cycles DO trigger reconnect.
+    struct BurstTransport final : ec::Transport {
+        std::atomic<int> drop_remaining{0};
+        uint32_t nonce = 0;
+        uint32_t cycle = 0;
+        bool armed = false;
+        bool Open(uint32_t, std::vector<ec::BoardImage>&, std::string&) override {
+            armed = false;
+            nonce = 0;
+            return true;
+        }
+        bool Receive(std::vector<ec::BoardImage>& boards, std::string&) override {
+            ++cycle;
+            const int rem = drop_remaining.load();
+            const bool drop = rem > 0;
+            if (drop) drop_remaining.fetch_sub(1);
+            for (auto& board : boards) {
+                board.operational = true;
+                board.complete = !drop;
+                dw::Payload token{};
+                w::Put32(token.data(), nonce);
+                token[4] = 2;
+                const auto record = dw::Encode(
+                    !armed ? dw::Type::Ready : dw::Type::Status, uint8_t(cycle), token);
+                std::fill(board.input.begin(), board.input.end(), 0);
+                std::copy(record.begin(), record.end(), board.input.begin());
+            }
+            return true;
+        }
+        bool Send(const std::vector<ec::BoardImage>& boards, std::string&) override {
+            for (const auto& board : boards) {
+                dw::View record{};
+                assert(dw::Decode(dw::Direction::Rx, board.output.data(),
+                                  dw::kBytes, record));
+                nonce = w::U32(record.payload.data());
+                armed |= record.type == dw::Type::Arm;
+            }
+            return true;
+        }
+        void Close() override {}
+    };
+    const auto config = Config(1);
+    const auto layout = ec::BuildPdoLayout(config);
+    auto transport = std::make_unique<BurstTransport>();
+    auto* raw_transport = transport.get();
+    ec::EthercatMaster master(config, {false, -1, 0}, std::move(transport), 8U);
+    host::EthercatSession session(layout.adapters.at("board0"));
+    master.Attach("board0", session);
+    assert(master.Start());
+    raw_transport->drop_remaining.store(3);
+    std::this_thread::sleep_for(10ms);
+    auto st = master.statistics();
+    assert(st.transient_incomplete_cycles == 3);
+    assert(st.pdo_loss_events == 0 && st.reconnect_attempts == 0);
+    assert(st.connection == ec::ConnectionState::kOnline);
+    raw_transport->drop_remaining.store(8);
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!master.statistics().reconnect_successes && master.healthy() &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    st = master.statistics();
+    assert(st.pdo_loss_events == 1 && st.reconnect_successes == 1);
+    master.Stop();
+}
 void UnconfiguredHardware() {
     const auto config = Config();
     const auto layout = ec::BuildPdoLayout(config);
@@ -375,6 +442,7 @@ int main(int argc, char** argv) {
     assert(argc == 2);
     Commands();
     ReconnectCommands();
+    TransientIncompleteTolerance();
     UnconfiguredHardware();
     MasterLifecycle(1, 0);
     MasterLifecycle(3, 0);

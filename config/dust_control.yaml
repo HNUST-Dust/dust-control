@@ -1,8 +1,8 @@
 schema_version: 4
 motors: motors_params.yaml
 execution:
-  simulate: true
-  realtime: false
+  simulate: false
+  realtime: true
   enable_output: false
 ethercat:
   master_index: 0
@@ -11,22 +11,31 @@ ethercat:
   limits: {max_rxpdo_bytes: 4096, max_txpdo_bytes: 4096, max_wire_time_us: 125}
   thread: {cpu: 3, priority: 80}
 adapters:
-  base:
-    protocol: dtg1
+  adapter1:
+    protocol: dta1
     alias: 0
     position: 0
     vendor_id: 3415
-    product_code: 1146372913
+    product_code: 1146372401
+  adapter2:
+    protocol: dta2
+    alias: 0
+    position: 1
+    vendor_id: 3415
+    product_code: 1146372402
 modules:
   chassis:
     enabled: true
-    sensor_adapter: base
+    remote_adapter: adapter1
+    imu_adapter: adapter2
     thread: {cpu: 2, priority: 70}
   gimbal:
     enabled: true
-    adapter: null
-    thread: {cpu: null, priority: 0}
+    adapter: adapter1
+    imu_device: /dev/ttyUSB0
+    imu_baud: 921600
+    thread: {cpu: 1, priority: 60}
   ui:
     enabled: true
-    adapter: base
+    adapter: adapter1
     thread: {cpu: null, priority: 0}

@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "adapter_profiles.hpp"
 #include "pdo_schema.hpp"
 
 namespace dust_control::ethercat {
@@ -16,6 +17,7 @@ struct AdapterPdoConfig {
     uint16_t position = 0;
     uint32_t vendor_id = 0;
     uint32_t product_code = 0;
+    AdapterProtocol protocol = AdapterProtocol::kDtg1;
 };
 struct PdoConfig {
     uint32_t master_index = 0;
@@ -45,11 +47,13 @@ struct ProcessImageLayout {
 struct AdapterPdoLayout {
     uint16_t alias = 0;
     uint16_t position = 0;
+    AdapterProtocol protocol = AdapterProtocol::kDtg1;
     ProcessImageLayout rx;
     ProcessImageLayout tx;
-    // 固件协议签名；修改布局必须同步从站固件。
+    // 固件协议签名与 0x2100:4..22 启动参数；修改布局必须同步从站固件。
     uint32_t layout_signature = 0;
     uint32_t cycle_time_us = pdo::kCycleTimeUs;
+    std::array<uint32_t, 19> startup_values = pdo::kStartupValues;
 };
 struct PdoLayout {
     uint16_t version = kLayoutVersion;

@@ -8,6 +8,7 @@
 #include "dust_control_config.hpp"
 #include "gimbal/gimbal_runtime.hpp"
 #include "hardware/ethercat/master.hpp"
+#include "hardware/imu/hi91_serial_reader.hpp"
 #include "hardware/imu/imu_config.hpp"
 #include "hardware/motors/motor_config.hpp"
 #include "hardware/remote/remote_config.hpp"
@@ -65,6 +66,7 @@ class DustControl {
     std::unique_ptr<ethercat::EthercatMaster> master_;
     std::atomic<bool> startup_ready_{false};
     std::unique_ptr<chassis::ChassisRuntime> chassis_;
+    std::unique_ptr<devices::Hi91SerialReader> gimbal_imu_reader_;
     std::unique_ptr<gimbal::GimbalRuntime> gimbal_;
     std::unique_ptr<ui::UiRuntime> ui_;
     bool started_ = false;

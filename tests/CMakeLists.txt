@@ -79,6 +79,11 @@ target_link_libraries(ethercat_dtg1_contracts PRIVATE dust_ethercat)
 target_compile_options(ethercat_dtg1_contracts PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME ethercat.dtg1_contracts COMMAND ethercat_dtg1_contracts)
 
+add_executable(ethercat_dual_adapter_contracts ethercat/dual_adapter.cpp)
+target_link_libraries(ethercat_dual_adapter_contracts PRIVATE dust_ethercat)
+target_compile_options(ethercat_dual_adapter_contracts PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME ethercat.dual_adapter COMMAND ethercat_dual_adapter_contracts)
+
 add_executable(ethercat_motor_command_contracts ethercat/motor_commands.cpp)
 target_link_libraries(ethercat_motor_command_contracts PRIVATE dust_chassis dust_ethercat)
 target_compile_options(ethercat_motor_command_contracts PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic -Werror)
@@ -179,3 +184,8 @@ add_test(NAME chassis.body_motion_estimator COMMAND chassis_body_motion_estimato
 
 add_test(NAME chassis.motion_diagnostics COMMAND ${Python3_EXECUTABLE}
   "${CMAKE_CURRENT_SOURCE_DIR}/chassis/motion_diagnostics.py")
+
+add_executable(gimbal_ui_interface_contracts gimbal_ui_interfaces.cpp)
+target_link_libraries(gimbal_ui_interface_contracts PRIVATE dust_gimbal dust_ui dust_ethercat)
+target_compile_options(gimbal_ui_interface_contracts PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME modules.gimbal_ui_interfaces COMMAND gimbal_ui_interface_contracts)
