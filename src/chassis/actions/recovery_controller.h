@@ -23,6 +23,8 @@ struct RecoveryGimbalStatus {
     bool available = false;
     bool safe_for_leg_motion = true;
     bool aligned = true;
+    bool yaw_valid = false;
+    double rel_yaw_rad = 0.0;
 };
 
 struct RecoveryControllerOutput {
@@ -47,6 +49,9 @@ class RecoveryController {
     RecoveryPhase phase() const {
         return phase_;
     }
+    int turnover_direction() const {
+        return turnover_direction_;
+    }
 
    private:
     const ChassisConfig config_;
@@ -61,7 +66,8 @@ class RecoveryController {
         double speed_integral = 0.0;
     };
 
-    void EnterPhase(RecoveryPhase phase, const ChassisCycleInput &input);
+    void EnterPhase(RecoveryPhase phase, const ChassisCycleInput &input,
+                    const RecoveryGimbalStatus &gimbal = {});
     void UpdatePhase(const ChassisCycleInput &input,
                      const RecoveryGimbalStatus &gimbal, double dt);
     void ResetTurnoverAlignment(const ChassisCycleInput &input);
@@ -82,7 +88,7 @@ class RecoveryController {
     double turnover_angle_ = 0.0;
     bool turnover_aligned_ = false;
     bool turnover_upright_hold_ = false;
-    int turnover_direction_ = 1;
+    int turnover_direction_ = -1;
     uint32_t turnover_reversals_ = 0U;
     bool reference_initialized_ = false;
     SidePair<double> leg_length_reference_{};

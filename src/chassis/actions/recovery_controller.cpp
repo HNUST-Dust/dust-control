@@ -15,9 +15,10 @@ constexpr double kRecoveryUprightAccelThresholdG = 0.4;
 constexpr double kRecoveryMaximumLegLength = 0.33;
 constexpr double kRecoveryMinimumLegLength = 0.15;
 constexpr double kRecoverySwingTheta = 1.45;
-constexpr double kRecoveryTurnoverAlignmentRateDeg = 180.0;
-constexpr double kRecoveryTurnoverSweepRateDeg = 787.5;
-constexpr double kRecoveryTurnoverApproachRateDeg = 145.0;
+constexpr double kRecoveryTurnoverAlignmentRateDeg = 140.0;
+constexpr double kRecoveryTurnoverSweepRateDeg = 360.0;
+constexpr double kRecoveryTurnoverGimbalYieldRateDeg = 160.0;
+constexpr double kRecoveryTurnoverApproachRateDeg = 100.0;
 constexpr double kRecoveryTurnoverSlowProjection = -0.10;
 constexpr double kRecoveryTurnoverHoldProjection = 0.68;
 constexpr double kRecoveryTurnoverUprightProjection = 0.84;
@@ -25,24 +26,26 @@ constexpr double kRecoveryTurnoverResumeProjection = 0.45;
 constexpr double kRecoveryTurnoverSettleRateDeg = 150.0;
 constexpr double kRecoveryTurnoverAlignmentDeg = 10.0;
 constexpr double kRecoveryTurnoverTrackingDeg = 25.0;
-constexpr double kRecoverySwingAngleRateDeg = 360.0;
-constexpr double kRecoverySwingFinishRateDeg = 90.0;
+constexpr double kRecoveryTurnoverGimbalSafeYawDeg = 45.0;
+constexpr double kRecoverySwingAngleRateDeg = 220.0;
+constexpr double kRecoverySwingFinishRateDeg = 60.0;
 constexpr double kRecoverySwingFinishArcDeg = 45.0;
-constexpr double kRecoveryDrawbackAngleRateDeg = 200.0;
-constexpr double kRecoveryExtendLegRate = 1.2;
-constexpr double kRecoveryEscapeLegRate = 1.8;
-constexpr double kRecoveryDrawbackLegRate = 1.2;
+constexpr double kRecoveryDrawbackAngleRateDeg = 150.0;
+constexpr double kRecoveryExtendLegRate = 1.0;
+constexpr double kRecoveryEscapeLegRate = 1.5;
+constexpr double kRecoveryDrawbackLegRate = 0.9;
 constexpr double kRecoveryTurnoverStuckSpeedDeg = 35.0;
 constexpr double kRecoverySwingStuckSpeedDeg = 15.0;
 constexpr uint32_t kRecoveryStuckTimeoutMs = 600;
+constexpr uint32_t kRecoveryTurnoverGimbalYieldMaxMs = 800;
 constexpr uint32_t kRecoveryInitAccelTimeoutMs = 250;
 constexpr uint32_t kRecoveryUprightHoldMs = 50;
 constexpr uint32_t kRecoveryTurnoverSettleHoldMs = 25;
 constexpr uint32_t kRecoveryReadyHoldMs = 50;
-constexpr uint32_t kRecoveryTurnoverTimeoutMs = 4000;
+constexpr uint32_t kRecoveryTurnoverTimeoutMs = 6000;
 constexpr uint32_t kRecoveryYawFrontTimeoutMs = 3000;
-constexpr uint32_t kRecoverySwingTimeoutMs = 2500;
-constexpr uint32_t kRecoveryDrawbackTimeoutMs = 1500;
+constexpr uint32_t kRecoverySwingTimeoutMs = 4000;
+constexpr uint32_t kRecoveryDrawbackTimeoutMs = 2000;
 constexpr uint32_t kRecoveryMaximumTurnoverReversals = 3;
 }  // namespace
 
@@ -86,7 +89,7 @@ void RecoveryController::Reset() {
     turnover_stuck_elapsed_s_ = turnover_angle_ = 0.0;
     turnover_aligned_ = false;
     turnover_upright_hold_ = false;
-    turnover_direction_ = 1;
+    turnover_direction_ = -1;
     turnover_reversals_ = 0U;
     reference_initialized_ = false;
     leg_length_reference_ = {};
@@ -99,10 +102,25 @@ void RecoveryController::Reset() {
 }
 
 void RecoveryController::EnterPhase(RecoveryPhase phase,
-                                    const ChassisCycleInput &input) {
+                                    const ChassisCycleInput &input,
+                                    const RecoveryGimbalStatus &gimbal) {
     phase_ = phase;
     phase_elapsed_s_ = ready_elapsed_s_ = 0.0;
     if (phase == RecoveryPhase::kTurnOver) {
+        // 默认 dir=-1（经底盘后侧翻，头朝底盘前时头后部着地）；
+        // 当头朝底盘后(>120°)，或头朝侧方(60°..120°)且底盘前半边更贴地(pitch<0)时，
+        // 切为 dir=+1（经底盘前侧翻）并配合云台柔力转向 180°，始终让头后部承力。
+        turnover_direction_ = -1;
+        if (gimbal.available && gimbal.yaw_valid &&
+            std::isfinite(gimbal.rel_yaw_rad)) {
+            const double abs_yaw =
+                std::abs(std::remainder(gimbal.rel_yaw_rad, kTwoPi));
+            if (abs_yaw > 120.0 * kDegToRad) {
+                turnover_direction_ = 1;
+            } else if (abs_yaw >= 60.0 * kDegToRad && input.pitch < 0.0) {
+                turnover_direction_ = 1;
+            }
+        }
         ResetTurnoverAlignment(input);
     }
 }
@@ -195,7 +213,7 @@ void RecoveryController::UpdatePhase(const ChassisCycleInput &input,
                                input);
                 }
             } else {
-                EnterPhase(RecoveryPhase::kTurnOver, input);
+                EnterPhase(RecoveryPhase::kTurnOver, input, gimbal);
             }
             break;
         }
@@ -269,8 +287,20 @@ void RecoveryController::UpdateTurnOver(const ChassisCycleInput &input,
         } else {
             const double approach = std::clamp((upright_projection - kRecoveryTurnoverSlowProjection) /
                 (kRecoveryTurnoverHoldProjection - kRecoveryTurnoverSlowProjection), 0.0, 1.0);
-            const double rate = std::lerp(kRecoveryTurnoverSweepRateDeg,
-                                          kRecoveryTurnoverApproachRateDeg, approach);
+            double rate = std::lerp(kRecoveryTurnoverSweepRateDeg,
+                                    kRecoveryTurnoverApproachRateDeg, approach);
+            if (gimbal.available && gimbal.yaw_valid &&
+                std::isfinite(gimbal.rel_yaw_rad) &&
+                phase_elapsed_s_ <
+                    static_cast<double>(kRecoveryTurnoverGimbalYieldMaxMs) * 0.001) {
+                const double target_yaw =
+                    (turnover_direction_ > 0) ? (0.5 * kTwoPi) : 0.0;
+                const double yaw_err = std::abs(
+                    std::remainder(gimbal.rel_yaw_rad - target_yaw, kTwoPi));
+                if (yaw_err > kRecoveryTurnoverGimbalSafeYawDeg * kDegToRad) {
+                    rate = std::min(rate, kRecoveryTurnoverGimbalYieldRateDeg);
+                }
+            }
             // 任一侧跟不上时保持共同目标，避免领先侧继续拉大角差。
             if (angle_error(input.leg.left.angle) <= kRecoveryTurnoverTrackingDeg * kDegToRad &&
                 angle_error(input.leg.right.angle) <= kRecoveryTurnoverTrackingDeg * kDegToRad) {

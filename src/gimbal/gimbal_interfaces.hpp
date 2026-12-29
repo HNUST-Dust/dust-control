@@ -53,8 +53,9 @@ class GimbalCanPort {
 
 enum class GimbalRecoveryAlignMode : uint8_t {
     kNormal = 0U,
-    kSoftAlignLow,    // 翻倒/翻身期（可能压地）：小力矩柔顺回正 Yaw + Pitch 软阻尼
-    kSoftAlignReady,  // 直立预摆期：温和编码器回中锁定正前方（防摆腿碰撞云台）
+    kSoftAlignLow,      // 翻倒/翻身期(dir=-1 滚过底盘后)：小力矩柔顺将头对向底盘前(0°)，头后部着地
+    kSoftAlignReady,    // 直立预摆期：温和编码器回中锁定正前方(0°)（防摆腿碰撞云台）
+    kSoftAlignLowRear,  // 翻身期(dir=+1 滚过底盘前)：小力矩柔顺将头对向底盘后(180°)，头后部着地
 };
 
 struct GimbalRecoveryDirective {

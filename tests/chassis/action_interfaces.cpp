@@ -102,7 +102,7 @@ void RecoveryPaths(bool trace) {
         bool terminal = false;
         unsigned swing_ticks = 0;
         visited[size_t(recovery.phase())] = true;
-        for (unsigned tick = 0; tick < 4500; ++tick) {
+        for (unsigned tick = 0; tick < 6500; ++tick) {
             input.imu.vertical_accel_g = 1;
             if (scenario == Scenario::kInvalidAcceleration) {
                 input.imu.vertical_accel_g = 0;
@@ -195,16 +195,16 @@ void RecoveryTurnoverBrakingAndSwing() {
     const double start = recovery.leg_angle_reference().left;
     recovery.Update(input);
     const double sweep = recovery.leg_angle_reference().left;
-    assert(std::abs(sweep - start - 787.5 * kDegToRad * input.dt) < 1e-9);
+    assert(std::abs(sweep - start + 360.0 * kDegToRad * input.dt) < 1e-9);
     assert(sweep == recovery.leg_angle_reference().right);
 
     input.roll = 70.0 * kDegToRad;
     input.imu.vertical_accel_g = 0.3;
     SetPose(input, 0.25, 0.25, sweep, sweep);
     recovery.Update(input);
-    const double approach_rate = (recovery.leg_angle_reference().left - sweep) /
+    const double approach_rate = -(recovery.leg_angle_reference().left - sweep) /
                                  (kDegToRad * input.dt);
-    assert(approach_rate > 145.0 && approach_rate < 787.5);
+    assert(approach_rate > 100.0 && approach_rate < 360.0);
 
     input.roll = 15.0 * kDegToRad;
     input.roll_rate = 180.0 * kDegToRad;
@@ -223,7 +223,7 @@ void RecoveryTurnoverBrakingAndSwing() {
     const double swing_start = recovery.leg_angle_reference().left;
     recovery.Update(input);
     assert(std::abs(recovery.leg_angle_reference().left - swing_start +
-                    360.0 * kDegToRad * input.dt) < 1e-9);
+                    220.0 * kDegToRad * input.dt) < 1e-9);
 }
 void ClimbPaths(bool trace) {
     std::array<bool, 5> visited{};
@@ -963,7 +963,37 @@ int main(int argc, char** argv) {
             assert(step.phase == chassis::RecoveryPhase::kTurnOver);
         }
         assert(std::remainder(recovery.leg_angle_reference().left - mid,
-                              chassis::chassis_config::kTwoPi) > 10.0 * kDegToRad);
+                              chassis::chassis_config::kTwoPi) < -10.0 * kDegToRad);
+    }
+    {
+        // 头朝底盘侧方且 pitch<0 时，翻身选 dir=+1（经前侧翻配合头转180°）并限速等待云台避让。
+        using chassis::chassis_config::kDegToRad;
+        chassis::RecoveryController recovery;
+        chassis::ChassisCycleInput input{};
+        input.dt = 0.001;
+        input.roll = 148.0 * kDegToRad;
+        input.pitch = -45.0 * kDegToRad;
+        input.imu.vertical_accel_g = -0.6;
+        SetPose(input, 0.33, 0.33, 1.5, 1.5);
+        chassis::RecoveryGimbalStatus gimbal{true, false, false, true, 90.0 * kDegToRad};
+        assert(recovery.Update(input, gimbal).phase == chassis::RecoveryPhase::kTurnOver);
+        assert(recovery.turnover_direction() == 1);
+        recovery.Update(input, gimbal);
+        const double start = recovery.leg_angle_reference().left;
+        recovery.Update(input, gimbal);
+        const double delta = recovery.leg_angle_reference().left - start;
+        assert(std::abs(delta - 160.0 * kDegToRad * input.dt) < 1e-9);
+
+        // 头朝侧方但 pitch>=0 时，翻身选 dir=-1（经后侧翻配合头转0°）并同样限速等待避让。
+        recovery.Reset();
+        input.pitch = 45.0 * kDegToRad;
+        assert(recovery.Update(input, gimbal).phase == chassis::RecoveryPhase::kTurnOver);
+        assert(recovery.turnover_direction() == -1);
+        recovery.Update(input, gimbal);
+        const double start_neg = recovery.leg_angle_reference().left;
+        recovery.Update(input, gimbal);
+        const double delta_neg = recovery.leg_angle_reference().left - start_neg;
+        assert(std::abs(delta_neg + 160.0 * kDegToRad * input.dt) < 1e-9);
     }
     {
         // kYawFront 在云台未对齐时必须阻塞摆腿，超时 3s 安全进入 kFailed。
@@ -972,7 +1002,7 @@ int main(int argc, char** argv) {
         input.dt = 0.001;
         input.imu.vertical_accel_g = 1.0;
         SetPose(input, 0.33, 0.33, 0.0, 0.0);
-        chassis::RecoveryGimbalStatus gimbal{true, false, false};
+        chassis::RecoveryGimbalStatus gimbal{true, false, false, false, 0.0};
         for (int tick = 0; tick < 3050; ++tick) {
             const auto step = recovery.Update(input, gimbal);
             assert(step.phase != chassis::RecoveryPhase::kSwing);

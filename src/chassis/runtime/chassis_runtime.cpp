@@ -132,9 +132,13 @@ void ChassisRuntime::Run() {
             rec_mode = 1U;
         } else if (st == ChassisControlState::kRecovery) {
             const auto phase = controller_.recovery_controller().phase();
-            if (phase == RecoveryPhase::kInit ||
-                phase == RecoveryPhase::kTurnOver) {
+            if (phase == RecoveryPhase::kInit) {
                 rec_mode = 1U;
+            } else if (phase == RecoveryPhase::kTurnOver) {
+                rec_mode =
+                    (controller_.recovery_controller().turnover_direction() > 0)
+                        ? 3U
+                        : 1U;
             } else if (phase == RecoveryPhase::kYawFront ||
                        phase == RecoveryPhase::kSwing ||
                        phase == RecoveryPhase::kDrawBack) {

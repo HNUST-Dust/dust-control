@@ -184,6 +184,8 @@ void ChassisController::ComputeControlOutput(const ChassisCycleInput& input,
                     std::abs(rel_yaw) <= 12.0 * chassis_config::kDegToRad;
                 gimbal.aligned = aligned;
                 gimbal.safe_for_leg_motion = aligned;
+                gimbal.yaw_valid = yaw_ok;
+                gimbal.rel_yaw_rad = rel_yaw;
             }
             const auto recovery = recovery_controller_.Update(input, gimbal);
             output = recovery.control;

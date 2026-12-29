@@ -303,7 +303,11 @@ class GimbalLqiController {
         if (!remote_fresh || !remote.robot_enable) {
             return out;
         }
-        const bool low_torque = (mode == GimbalRecoveryAlignMode::kSoftAlignLow);
+        const bool low_torque =
+            (mode == GimbalRecoveryAlignMode::kSoftAlignLow ||
+             mode == GimbalRecoveryAlignMode::kSoftAlignLowRear);
+        const double yaw_target_offset =
+            (mode == GimbalRecoveryAlignMode::kSoftAlignLowRear) ? M_PI : 0.0;
         const double yaw_kp = low_torque ? 3.5 : 6.0;
         const double yaw_kd = low_torque ? 0.25 : 0.35;
         const double yaw_lim = low_torque ? 1.2 : 2.2;
@@ -312,7 +316,8 @@ class GimbalLqiController {
         if (yaw_motor.fresh && yaw_motor.feedback.valid) {
             if (yaw_motor.feedback.enabled) {
                 const double err_y = WrapAngleRad(
-                    sign_y * (yaw_motor.feedback.position_rad - yaw_zero_rad));
+                    sign_y * (yaw_motor.feedback.position_rad - yaw_zero_rad) -
+                    yaw_target_offset);
                 const double vel_y = sign_y * yaw_motor.feedback.velocity_rad_s;
                 const double tau_y = std::clamp(-(yaw_kp * err_y + yaw_kd * vel_y),
                                                 -yaw_lim, yaw_lim);
@@ -320,7 +325,8 @@ class GimbalLqiController {
                 out.yaw.mode = devices::MotorMode::kTorque;
                 out.yaw.torque_nm = static_cast<float>(motor_tau);
                 out.yaw_torque_nm = motor_tau;
-                out.yaw_target_rad = yaw_zero_rad;
+                out.yaw_target_rad =
+                    WrapAngleRad(yaw_zero_rad + sign_y * yaw_target_offset);
                 out.active = true;
             } else if (yaw_motor.control_status == 0U) {
                 out.yaw.mode = devices::MotorMode::kEnable;
