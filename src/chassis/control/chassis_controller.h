@@ -43,6 +43,7 @@ class ChassisController {
     ClimbStairsController climb_stairs_controller_;
     double action_position_error_ = 0.0;
     BalanceController balance_controller_;
+    const ChassisConfig config_;
     ChassisInputReader input_reader_;
     SupportForceEstimator support_force_estimator_;
     FlightController flight_controller_;

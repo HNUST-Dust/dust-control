@@ -126,6 +126,22 @@ void ChassisRuntime::Run() {
             options_.enable_output && disabled_observed &&
                 (!options_.startup_ready || options_.startup_ready->load()),
             &sample.input);
+        uint8_t rec_mode = 0U;
+        const auto st = controller_.state();
+        if (st == ChassisControlState::kTiltFault) {
+            rec_mode = 1U;
+        } else if (st == ChassisControlState::kRecovery) {
+            const auto phase = controller_.recovery_controller().phase();
+            if (phase == RecoveryPhase::kInit ||
+                phase == RecoveryPhase::kTurnOver) {
+                rec_mode = 1U;
+            } else if (phase == RecoveryPhase::kYawFront ||
+                       phase == RecoveryPhase::kSwing ||
+                       phase == RecoveryPhase::kDrawBack) {
+                rec_mode = 2U;
+            }
+        }
+        gimbal_recovery_mode_.store(rec_mode, std::memory_order_release);
         sample.motor_targets = output.motor_targets;
         sample.wheel_command_sign = wheel_command_sign_;
         sample.motion = output.motion;
@@ -135,6 +151,7 @@ void ChassisRuntime::Run() {
         PublishObservation(sample, tick_start, ++observation_sequence,
                            late_cycles, observation_drops);
     }
+    gimbal_recovery_mode_.store(0U, std::memory_order_release);
     std::cout << "Stopped; missed control releases=" << late_cycles
               << std::endl;
 }
@@ -193,6 +210,12 @@ ControllerInputs ChassisRuntime::ReadInputs() {
         input.remote = remote.remote;
         input.remote_disable_pose = remote.disable_pose;
         input.imu = devices_.imu->Read();
+    }
+    if (devices_.read_gimbal_yaw) {
+        const auto yaw = devices_.read_gimbal_yaw();
+        input.gimbal_available = yaw.available;
+        input.gimbal_yaw_valid = yaw.valid;
+        input.gimbal_yaw_rad = yaw.position_rad;
     }
     // Recheck after sensor copies: a reconnect must not turn cached feedback
     // into apparently fresh control input. The generation also travels with

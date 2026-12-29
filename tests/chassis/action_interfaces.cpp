@@ -223,7 +223,7 @@ void RecoveryTurnoverBrakingAndSwing() {
     const double swing_start = recovery.leg_angle_reference().left;
     recovery.Update(input);
     assert(std::abs(recovery.leg_angle_reference().left - swing_start +
-                    822.5 * kDegToRad * input.dt) < 1e-9);
+                    360.0 * kDegToRad * input.dt) < 1e-9);
 }
 void ClimbPaths(bool trace) {
     std::array<bool, 5> visited{};
@@ -923,6 +923,63 @@ int main(int argc, char** argv) {
     const bool trace = argc == 2 && std::string_view(argv[1]) == "--trace";
     std::cout << std::setprecision(17);
     RecoveryTurnoverBrakingAndSwing();
+    {
+        // 短腿直立重使能：应直接进入 kDrawBack 而不经过 kSwing 猛伸腿。
+        using chassis::chassis_config::kDegToRad;
+        chassis::RecoveryController recovery;
+        chassis::ChassisCycleInput input{};
+        input.dt = 0.001;
+        input.imu.vertical_accel_g = 1.0;
+        input.pitch = 10.4 * kDegToRad;
+        input.roll = 0.1 * kDegToRad;
+        SetPose(input, 0.156, 0.155, -19.5 * kDegToRad, -20.5 * kDegToRad);
+        const auto first = recovery.Update(input);
+        assert(first.phase == chassis::RecoveryPhase::kDrawBack);
+        for (int tick = 0; tick < 80; ++tick) {
+            if (tick >= 20) {
+                SetPose(input, 0.15, 0.15, input.pitch, input.pitch);
+            }
+            const auto step = recovery.Update(input);
+            assert(step.phase != chassis::RecoveryPhase::kSwing);
+            if (step.finished) {
+                break;
+            }
+        }
+        assert(recovery.phase() == chassis::RecoveryPhase::kReturn);
+    }
+    {
+        // 翻倒后双腿叉开压在车底导致对齐卡死时，应突破对齐死锁并推进扫腿参考角。
+        using chassis::chassis_config::kDegToRad;
+        chassis::RecoveryController recovery;
+        chassis::ChassisCycleInput input{};
+        input.dt = 0.001;
+        input.imu.vertical_accel_g = -0.7;
+        input.pitch = -42.0 * kDegToRad;
+        input.roll = -143.0 * kDegToRad;
+        SetPose(input, 0.335, 0.332, 108.5 * kDegToRad, 121.6 * kDegToRad);
+        const double mid = 115.05 * kDegToRad;
+        for (int tick = 0; tick < 700; ++tick) {
+            const auto step = recovery.Update(input);
+            assert(step.phase == chassis::RecoveryPhase::kTurnOver);
+        }
+        assert(std::remainder(recovery.leg_angle_reference().left - mid,
+                              chassis::chassis_config::kTwoPi) > 10.0 * kDegToRad);
+    }
+    {
+        // kYawFront 在云台未对齐时必须阻塞摆腿，超时 3s 安全进入 kFailed。
+        chassis::RecoveryController recovery;
+        chassis::ChassisCycleInput input{};
+        input.dt = 0.001;
+        input.imu.vertical_accel_g = 1.0;
+        SetPose(input, 0.33, 0.33, 0.0, 0.0);
+        chassis::RecoveryGimbalStatus gimbal{true, false, false};
+        for (int tick = 0; tick < 3050; ++tick) {
+            const auto step = recovery.Update(input, gimbal);
+            assert(step.phase != chassis::RecoveryPhase::kSwing);
+            if (step.failed) break;
+        }
+        assert(recovery.phase() == chassis::RecoveryPhase::kFailed);
+    }
     RecoveryPaths(trace);
     ClimbPaths(trace);
     JointMapping(trace);

@@ -40,6 +40,10 @@ void ChassisInputReader::Read(const ControllerInputs &sources,
         last_remote_sequence_ != 0U && now_us >= last_remote_update_us_ &&
         now_us - last_remote_update_us_ <= deadlines_.remote_us;
     input.requested_enable = input.remote_fresh && input.remote.robot_enable;
+    input.gimbal_available = sources.gimbal_available;
+    input.gimbal_yaw_valid =
+        sources.gimbal_yaw_valid && std::isfinite(sources.gimbal_yaw_rad);
+    input.gimbal_yaw_rad = input.gimbal_yaw_valid ? sources.gimbal_yaw_rad : 0.0;
 
     dust_control::devices::ImuSample new_imu = {};
     new_imu = sources.imu;

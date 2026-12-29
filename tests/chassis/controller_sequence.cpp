@@ -80,11 +80,14 @@ class Sequence {
         }
         Tick();
         assert(state() == State::kRecovery);
-        assert(controller_.recovery_controller().phase() == chassis::RecoveryPhase::kSwing);
-        SetPose(0.31, 1.45);
-        for (unsigned i = 0; i < 50; ++i) {
-            Tick();
-            assert(state() == State::kRecovery);
+        // 短腿直立重使能会直接进入 kDrawBack；若初始为长腿/歪腿则先经 kSwing。
+        if (controller_.recovery_controller().phase() ==
+            chassis::RecoveryPhase::kSwing) {
+            SetPose(0.31, 1.45);
+            for (unsigned i = 0; i < 50; ++i) {
+                Tick();
+                assert(state() == State::kRecovery);
+            }
         }
         assert(controller_.recovery_controller().phase() == chassis::RecoveryPhase::kDrawBack);
         SetPose(0.15);

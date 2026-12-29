@@ -108,6 +108,19 @@ void ValidateChassisConfig(const ChassisConfig& config) {
         throw std::runtime_error(
             "Invalid chassis parameter: balance.turn_torque_limit_nm");
     }
+    if (!std::isfinite(config.gimbal_follow_yaw_zero_rad) ||
+        !std::isfinite(config.gimbal_follow_yaw_sign) ||
+        std::abs(config.gimbal_follow_yaw_sign) != 1.0 ||
+        !std::isfinite(config.gimbal_follow_kp) ||
+        config.gimbal_follow_kp < 0.0 ||
+        !std::isfinite(config.gimbal_follow_max_yaw_rate) ||
+        config.gimbal_follow_max_yaw_rate < 0.0 ||
+        !std::isfinite(config.gimbal_follow_deadband_rad) ||
+        config.gimbal_follow_deadband_rad < 0.0 ||
+        config.gimbal_follow_deadband_rad >= 1.0) {
+        throw std::invalid_argument(
+            "Invalid chassis parameter: balance.gimbal_follow");
+    }
     if (!std::isfinite(config.roll_compensation_kp) ||
         config.roll_compensation_kp < 0.0) {
         throw std::runtime_error(

@@ -29,6 +29,12 @@ balance:
   turn_torque_limit_nm: 1.2
   roll_compensation_kp_n_per_rad: 80.0
   roll_compensation_force_limit_n: 20.0
+  gimbal_follow:
+    yaw_zero_rad: 0.0
+    yaw_sign: 1.0
+    kp: 3.0
+    max_yaw_rate_rad_s: 4.5
+    deadband_rad: 0.03
 stool:
   target_leg_length_m: 0.15
   joint_position_kp: 20.0

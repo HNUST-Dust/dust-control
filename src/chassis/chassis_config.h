@@ -83,6 +83,11 @@ struct ChassisConfig {
     double max_turn_wheel_speed = 2.7;
     double turn_acceleration_limit = 1.5;
     double turn_torque_limit = 1.2;
+    double gimbal_follow_yaw_zero_rad = 0.0;
+    double gimbal_follow_yaw_sign = 1.0;
+    double gimbal_follow_kp = 3.0;
+    double gimbal_follow_max_yaw_rate = 4.5;
+    double gimbal_follow_deadband_rad = 0.03;
     double roll_compensation_kp = 80.0;
     double roll_compensation_force_limit = 20.0;
     double single_support_roll_force_limit = 0.0;

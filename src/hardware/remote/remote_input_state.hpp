@@ -23,6 +23,7 @@ struct RemoteInputState {
     bool run;
     bool robot_enable;
     bool fast_spin;
+    bool follow_gimbal;
     bool climb_stairs;
     bool jump;
     bool supercap;

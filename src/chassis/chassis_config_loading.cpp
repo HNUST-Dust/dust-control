@@ -23,10 +23,15 @@ ChassisConfig LoadChassisConfig(const std::string& file) {
          "remote_deadband", "roll_compensation_force_limit_n",
          "roll_compensation_kp_n_per_rad", "theta_bias_deg",
          "turn_acceleration_limit_mps2", "turn_torque_limit_nm"},
-        {"lqr", "single_support_roll_force_limit_n", "post_climb_leg_length_m"});
+        {"lqr", "single_support_roll_force_limit_n", "post_climb_leg_length_m", "gimbal_follow"});
     if (root["balance"]["lqr"]) {
         ValidateKeys(root["balance"]["lqr"],
                      {"roll_sign"});
+    }
+    if (const auto gf = root["balance"]["gimbal_follow"]) {
+        ValidateKeys(gf, {},
+                     {"yaw_zero_rad", "yaw_sign", "kp",
+                      "max_yaw_rate_rad_s", "deadband_rad"});
     }
     ValidateKeys(root["stool"],
                  {"joint_position_kp", "joint_position_max_speed_rad_s",
@@ -149,6 +154,23 @@ ChassisConfig LoadChassisConfig(const std::string& file) {
     if (root["balance"]["lqr"]) {
         const auto node = root["balance"]["lqr"];
         config.lqr_roll_sign = node["roll_sign"].as<double>();
+    }
+    if (const auto gf = root["balance"]["gimbal_follow"]) {
+        if (gf["yaw_zero_rad"]) {
+            config.gimbal_follow_yaw_zero_rad = gf["yaw_zero_rad"].as<double>();
+        }
+        if (gf["yaw_sign"]) {
+            config.gimbal_follow_yaw_sign = gf["yaw_sign"].as<double>();
+        }
+        if (gf["kp"]) {
+            config.gimbal_follow_kp = gf["kp"].as<double>();
+        }
+        if (gf["max_yaw_rate_rad_s"]) {
+            config.gimbal_follow_max_yaw_rate = gf["max_yaw_rate_rad_s"].as<double>();
+        }
+        if (gf["deadband_rad"]) {
+            config.gimbal_follow_deadband_rad = gf["deadband_rad"].as<double>();
+        }
     }
     config.remote_deadband = root["balance"]["remote_deadband"].as<double>();
     config.min_commanded_leg_length =

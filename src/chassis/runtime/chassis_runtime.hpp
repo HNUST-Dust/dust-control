@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #pragma once
 #include <atomic>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -37,10 +38,16 @@ struct ChassisMotorAdapter {
     const std::atomic<bool>* started = nullptr;
     const dust_control::host::MotorCommandEncoder* encoder = nullptr;
 };
+struct GimbalYawObservation {
+    bool available = false;
+    bool valid = false;
+    double position_rad = 0.0;
+};
 struct ChassisDevices {
     std::vector<ChassisMotorAdapter> motor_adapters;
     const devices::WflySbusDecoder* remote = nullptr;
     const devices::Hi91Imu* imu = nullptr;
+    std::function<GimbalYawObservation()> read_gimbal_yaw;
 };
 class ChassisRuntime {
    public:
@@ -64,6 +71,10 @@ class ChassisRuntime {
     bool TakeObservation(ChassisObservation& sample) {
         return observations_.Pop(sample);
     }
+    // 0=正常, 1=翻身/倾倒小力矩柔顺对齐(防压地伤电机), 2=直立预摆对齐锁定前方(防摆腿打云台)。
+    uint8_t gimbal_recovery_mode() const {
+        return gimbal_recovery_mode_.load(std::memory_order_acquire);
+    }
 
    private:
     void Run();
@@ -83,6 +94,7 @@ class ChassisRuntime {
     ChassisObservationQueue observations_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> finished_{false};
+    std::atomic<uint8_t> gimbal_recovery_mode_{0};
     std::thread worker_;
     std::string error_;
     std::array<uint64_t, 6> command_generations_{};

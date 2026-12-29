@@ -235,7 +235,7 @@ void TestGimbalInterfaces() {
     opts.enable_output = false;
     opts.startup_ready = &startup_ready;
     gimbal::GimbalDevices devs{port, &dta1.onboard_imu(),
-                               &dta1.wfly_sbus_decoder()};
+                               &dta1.wfly_sbus_decoder(), nullptr, {}};
     gimbal::GimbalRuntime readonly_rt(opts, devs);
 
     gimbal::GimbalCommand cmd{};
@@ -394,7 +394,7 @@ void TestRemoteFrictionFeederControl() {
     opts.enable_output = true;
     opts.startup_ready = &startup_ready;
     gimbal::GimbalDevices devs{port, &dta1.onboard_imu(),
-                               &dta1.wfly_sbus_decoder()};
+                               &dta1.wfly_sbus_decoder(), nullptr, {}};
     gimbal::GimbalRuntime rt(opts, devs);
 
     // 1. In (1,1), chassis sticks are shielded to zero; |msg[3]| < 0.5 keeps friction off.
@@ -485,6 +485,45 @@ void TestRemoteFrictionFeederControl() {
     assert(st.remote.remote.leg_length_delta > 0.5F);
     assert(!st.output_active && st.friction_left_command == 0 &&
            st.friction_right_command == 0 && st.feeder_command == 0);
+
+    // 9. Switch to (0,1) -> simultaneous gimbal + chassis-follow-gimbal (ch3 rotate shielded).
+    push_state(t0 + 10'000'000, 1450, 1450, 352, 1024, 0, 0, 0);
+    rt.StepOnce(t0 + 10'000'000);
+    st = rt.state();
+    assert(st.remote.remote.robot_enable && st.remote.remote.follow_gimbal);
+    assert(st.remote.remote.yaw_angle > 0.5F && st.remote.remote.chassis_rotate == 0.0F);
+    assert(!st.remote.remote.jump);
+
+    // 10. Switch to (0,2) -> chassis-follow-gimbal + jump.
+    push_state(t0 + 11'000'000, 1024, 1024, 352, 1696, 0, 0, 0);
+    rt.StepOnce(t0 + 11'000'000);
+    st = rt.state();
+    assert(st.remote.remote.robot_enable && st.remote.remote.follow_gimbal &&
+           st.remote.remote.jump);
+
+    // 11. Soft recovery align mode: low-torque ground protection and upright align.
+    gimbal::GimbalLqiController soft_ctrl{};
+    dust_control::input::RemoteInputState en_rc{};
+    en_rc.robot_enable = true;
+    gimbal::GimbalMotorState p_mot{}, y_mot{};
+    p_mot.fresh = y_mot.fresh = true;
+    p_mot.feedback.valid = y_mot.feedback.valid = true;
+    p_mot.feedback.enabled = y_mot.feedback.enabled = true;
+    y_mot.feedback.position_rad = 1.5;  // ~86 deg misaligned
+    y_mot.feedback.velocity_rad_s = 0.0;
+    p_mot.feedback.position_rad = 0.5;
+    p_mot.feedback.velocity_rad_s = 2.0;
+    const auto low = soft_ctrl.UpdateSoftRecoveryAlign(
+        true, en_rc, gimbal::GimbalRecoveryAlignMode::kSoftAlignLow,
+        0.0, 1.0, p_mot, y_mot);
+    assert(low.active && low.yaw.mode == dust_control::devices::MotorMode::kTorque);
+    assert(low.yaw_torque_nm < -1.1 && low.yaw_torque_nm >= -1.201);
+    assert(low.pitch_torque_nm < -0.4 && low.pitch_torque_nm >= -0.801);
+    const auto ready = soft_ctrl.UpdateSoftRecoveryAlign(
+        true, en_rc, gimbal::GimbalRecoveryAlignMode::kSoftAlignReady,
+        0.0, 1.0, p_mot, y_mot);
+    assert(ready.active && ready.yaw_torque_nm < -2.1 && ready.yaw_torque_nm >= -2.201);
+    assert(std::abs(ready.pitch_torque_nm) <= 1.801);
 }
 
 void TestUiVt03Interfaces() {

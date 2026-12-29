@@ -88,4 +88,34 @@ int main() {
     CHECK(std::abs(enabled_turn.allocated_turn_torque) > 0);
     CHECK(std::abs(enabled_turn.allocated_turn_torque) <= 2.0);
     CHECK(disabled_turn.allocated_turn_torque == 0);
+
+    // 底盘跟随云台：云台相对底盘逆时针偏转(+yaw)时，底盘产生逆时针转向力矩（左轮<右轮，即差模<0）。
+    dust_control::chassis::BalanceController follow_ccw(2.0), follow_cw(2.0),
+        follow_deadband(2.0), follow_missing(2.0);
+    auto make_follow_input = [&](bool yaw_valid, double yaw_rad, float vx) {
+        auto fi = input;
+        fi.remote.chassis_x = vx;
+        fi.remote.chassis_rotate = 0.0F;
+        fi.remote.follow_gimbal = true;
+        fi.gimbal_yaw_valid = yaw_valid;
+        fi.gimbal_yaw_rad = yaw_rad;
+        return fi;
+    };
+    dust_control::chassis::ChassisControlOutput out_ccw{}, out_cw{}, out_db{}, out_miss{};
+    auto fi_ccw = make_follow_input(true, 0.35, 0.0F);
+    auto fi_cw = make_follow_input(true, -0.35, 0.0F);
+    auto fi_db = make_follow_input(true, 0.01, 0.0F);
+    auto fi_miss = make_follow_input(false, 0.50, 0.0F);
+    for (unsigned tick = 0; tick < 200; ++tick) {
+        follow_ccw.Update(fi_ccw, out_ccw);
+        follow_cw.Update(fi_cw, out_cw);
+        follow_deadband.Update(fi_db, out_db);
+        follow_missing.Update(fi_miss, out_miss);
+    }
+    CHECK(out_ccw.allocated_turn_torque < -0.1);
+    CHECK(out_cw.allocated_turn_torque > 0.1);
+    CHECK(std::abs(out_db.allocated_turn_torque) < 1e-6);
+    CHECK(std::abs(out_miss.allocated_turn_torque) < 1e-6);
+    CHECK(follow_ccw.target_yaw_angle() > 0.25);
+    CHECK(follow_cw.target_yaw_angle() < -0.25);
 }

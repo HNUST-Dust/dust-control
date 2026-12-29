@@ -14,6 +14,9 @@ struct ControllerInputs {
     dust_control::input::RemoteInputState remote{};
     dust_control::devices::ImuSample imu{};
     bool remote_disable_pose = false;
+    bool gimbal_available = false;
+    bool gimbal_yaw_valid = false;
+    double gimbal_yaw_rad = 0.0;
     // Optional direct wheel-ground measurement, ordered left then right.
     std::optional<std::array<double, 2>> wheel_ground_force_n;
 };

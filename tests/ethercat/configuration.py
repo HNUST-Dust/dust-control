@@ -80,6 +80,9 @@ with tempfile.TemporaryDirectory() as temporary:
     run(wrong_mass)
     run(lambda d: d['chassis_params.yaml']['balance']['lqr'].__setitem__('roll_sign', 0))
     run(lambda d: d['chassis_params.yaml']['balance']['lqr'].__setitem__('extra', 1))
+    run(lambda d: d['chassis_params.yaml']['balance']['gimbal_follow'].__setitem__('yaw_sign', 0.0))
+    run(lambda d: d['chassis_params.yaml']['balance']['gimbal_follow'].__setitem__('kp', -1.0))
+    run(lambda d: d['chassis_params.yaml']['balance']['gimbal_follow'].__setitem__('extra', 1))
     run(lambda d: d['chassis_params.yaml']['gas_spring'].__setitem__('left_spring_stiffness_n_per_m', -1.0))
     run(lambda d: d['chassis_params.yaml']['gas_spring'].update(left_spring_stiffness_n_per_m=1000.0, left_spring_reference_length_m=0.0))
     def valid_linear_spring(d):

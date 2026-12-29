@@ -275,8 +275,15 @@ void GimbalRuntime::StepOnce(uint64_t now_ns) {
         } else if (options_.enable_output && startup_ok &&
                    (options_.enable_remote_friction_feeder ||
                     options_.enable_remote_gimbal_lqi)) {
+            const GimbalRecoveryDirective recovery_dir =
+                devices_.read_recovery_directive
+                    ? devices_.read_recovery_directive()
+                    : GimbalRecoveryDirective{};
+            const bool in_soft_recovery =
+                recovery_dir.mode != GimbalRecoveryAlignMode::kNormal;
+
             FrictionFeederOutput ff{};
-            if (options_.enable_remote_friction_feeder) {
+            if (options_.enable_remote_friction_feeder && !in_soft_recovery) {
                 ff = friction_feeder_.Update(
                     next.remote_fresh, next.remote.remote, next.friction_left,
                     next.friction_right, next.feeder, dt_s);
@@ -286,10 +293,17 @@ void GimbalRuntime::StepOnce(uint64_t now_ns) {
 
             GimbalLqiOutput lqi{};
             if (options_.enable_remote_gimbal_lqi) {
-                lqi = gimbal_lqi_.UpdateFromRemote(
-                    next.remote_fresh, next.remote.remote,
-                    next.gimbal_imu_fresh, next.gimbal_imu, next.pitch,
-                    next.yaw, dt_s);
+                if (in_soft_recovery) {
+                    lqi = gimbal_lqi_.UpdateSoftRecoveryAlign(
+                        next.remote_fresh, next.remote.remote,
+                        recovery_dir.mode, recovery_dir.yaw_zero_rad,
+                        recovery_dir.yaw_sign, next.pitch, next.yaw);
+                } else {
+                    lqi = gimbal_lqi_.UpdateFromRemote(
+                        next.remote_fresh, next.remote.remote,
+                        next.gimbal_imu_fresh, next.gimbal_imu, next.pitch,
+                        next.yaw, dt_s);
+                }
             } else {
                 gimbal_lqi_.Reset();
             }

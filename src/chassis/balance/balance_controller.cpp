@@ -466,7 +466,7 @@ BalanceController::MotionTracking BalanceController::UpdateMotionReferences(
     const ChassisCycleInput &input, const BodyMotionState &motion) {
     const bool motion_command_enabled =
         input.remote.run && input.requested_enable;
-    const double body_command =
+    double body_command =
         motion_command_enabled
             ? ApplyRemoteDeadband(input.remote.chassis_x, config_)
             : 0.0;
@@ -474,6 +474,23 @@ BalanceController::MotionTracking BalanceController::UpdateMotionReferences(
         motion_command_enabled
             ? ApplyRemoteDeadband(input.remote.chassis_rotate, config_)
             : 0.0;
+    const bool follow_gimbal = motion_command_enabled && input.remote.follow_gimbal;
+    double follow_rel_yaw = 0.0;
+    double follow_rel_err = 0.0;
+    const bool follow_yaw_ready =
+        follow_gimbal && input.gimbal_yaw_valid && std::isfinite(input.gimbal_yaw_rad);
+    if (follow_yaw_ready) {
+        follow_rel_yaw = std::remainder(
+            config_.gimbal_follow_yaw_sign *
+                (input.gimbal_yaw_rad - config_.gimbal_follow_yaw_zero_rad),
+            kTwoPi);
+        body_command *= std::cos(follow_rel_yaw);
+        if (std::abs(follow_rel_yaw) > config_.gimbal_follow_deadband_rad) {
+            follow_rel_err =
+                follow_rel_yaw -
+                std::copysign(config_.gimbal_follow_deadband_rad, follow_rel_yaw);
+        }
+    }
     const double leg_length_command =
         motion_command_enabled
             ? ApplyRemoteDeadband(input.remote.leg_length_delta, config_)
@@ -526,9 +543,6 @@ BalanceController::MotionTracking BalanceController::UpdateMotionReferences(
         yaw_command_scale = std::clamp((kSpinYawDerateStop - theta_difference) /
             (kSpinYawDerateStop - kSpinYawDerateStart), 0.0, 1.0);
     }
-    target_yaw_rate_ = MoveToward(
-        target_yaw_rate_, -turn_command * config_.max_yaw_rate() * yaw_command_scale,
-        config_.yaw_acceleration_limit() * input.dt);
     const double measured_yaw =
         static_cast<double>(input.imu.yaw_deg) * kDegToRad;
     if (!yaw_reference_initialized_) {
@@ -536,13 +550,37 @@ BalanceController::MotionTracking BalanceController::UpdateMotionReferences(
         yaw_reference_initialized_ = true;
     }
 
-    if (yaw_command_scale < 1.0) {
-        // Let the rate loop slow the spin without accumulating a yaw angle
-        // error that would demand another burst of steering when it recovers.
-        target_yaw_angle_ = measured_yaw;
+    if (follow_gimbal) {
+        if (follow_yaw_ready) {
+            const double max_follow_rate = std::min(
+                config_.gimbal_follow_max_yaw_rate, config_.max_yaw_rate());
+            const double desired_follow_rate = std::clamp(
+                config_.gimbal_follow_kp * follow_rel_err, -max_follow_rate,
+                max_follow_rate);
+            target_yaw_rate_ = MoveToward(
+                target_yaw_rate_, desired_follow_rate,
+                config_.yaw_acceleration_limit() * input.dt);
+            target_yaw_angle_ =
+                std::remainder(measured_yaw + follow_rel_err, kTwoPi);
+        } else {
+            target_yaw_rate_ = MoveToward(
+                target_yaw_rate_, 0.0,
+                config_.yaw_acceleration_limit() * input.dt);
+            target_yaw_angle_ = measured_yaw;
+        }
     } else {
-        target_yaw_angle_ =
-            std::remainder(target_yaw_angle_ + target_yaw_rate_ * input.dt, kTwoPi);
+        target_yaw_rate_ = MoveToward(
+            target_yaw_rate_,
+            -turn_command * config_.max_yaw_rate() * yaw_command_scale,
+            config_.yaw_acceleration_limit() * input.dt);
+        if (yaw_command_scale < 1.0) {
+            // Let the rate loop slow the spin without accumulating a yaw angle
+            // error that would demand another burst of steering when it recovers.
+            target_yaw_angle_ = measured_yaw;
+        } else {
+            target_yaw_angle_ = std::remainder(
+                target_yaw_angle_ + target_yaw_rate_ * input.dt, kTwoPi);
+        }
     }
     const double raw_yaw_rate = static_cast<double>(input.imu.yaw_rate_rad_s);
     if (!yaw_rate_filter_initialized_) {

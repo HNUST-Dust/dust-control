@@ -18,6 +18,7 @@ ChassisController::ChassisController(InputDeadlines deadlines,
       recovery_controller_(config),
       climb_stairs_controller_(config),
       balance_controller_(wheel_torque_limit, config),
+      config_(config),
       input_reader_(deadlines, config),
       support_force_estimator_(config),
       flight_controller_(config),
@@ -166,7 +167,25 @@ void ChassisController::ComputeControlOutput(const ChassisCycleInput& input,
         case ChassisControlState::kTiltFault:
             return;
         case ChassisControlState::kRecovery: {
-            const auto recovery = recovery_controller_.Update(input);
+            RecoveryGimbalStatus gimbal{};
+            if (input.gimbal_available) {
+                gimbal.available = true;
+                const bool yaw_ok =
+                    input.gimbal_yaw_valid && std::isfinite(input.gimbal_yaw_rad);
+                const double rel_yaw =
+                    yaw_ok ? std::remainder(
+                                 config_.gimbal_follow_yaw_sign *
+                                     (input.gimbal_yaw_rad -
+                                      config_.gimbal_follow_yaw_zero_rad),
+                                 chassis_config::kTwoPi)
+                           : 0.0;
+                const bool aligned =
+                    yaw_ok &&
+                    std::abs(rel_yaw) <= 12.0 * chassis_config::kDegToRad;
+                gimbal.aligned = aligned;
+                gimbal.safe_for_leg_motion = aligned;
+            }
+            const auto recovery = recovery_controller_.Update(input, gimbal);
             output = recovery.control;
             if (recovery.failed) {
                 state_machine_.MarkRecoveryFailed();

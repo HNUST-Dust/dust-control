@@ -139,6 +139,9 @@ struct ChassisCycleInput {
     uint64_t imu_age_us = UINT64_MAX;
     uint32_t remote_age_ms = UINT32_MAX;
     bool remote_fresh = false;
+    bool gimbal_available = false;
+    bool gimbal_yaw_valid = false;
+    double gimbal_yaw_rad = 0.0;
     bool feedback_valid = false;
     // 由总控支撑力估计器在输入读取之后填入；不代表绝对可靠的接触测量。
     bool hip_height_valid = false;

@@ -23,11 +23,11 @@ constexpr double kRecoveryTurnoverHoldProjection = 0.68;
 constexpr double kRecoveryTurnoverUprightProjection = 0.84;
 constexpr double kRecoveryTurnoverResumeProjection = 0.45;
 constexpr double kRecoveryTurnoverSettleRateDeg = 150.0;
-constexpr double kRecoveryTurnoverAlignmentDeg = 5.0;
-constexpr double kRecoveryTurnoverTrackingDeg = 10.0;
-constexpr double kRecoverySwingAngleRateDeg = 822.5;
-constexpr double kRecoverySwingFinishRateDeg = 180.0;
-constexpr double kRecoverySwingFinishArcDeg = 25.0;
+constexpr double kRecoveryTurnoverAlignmentDeg = 10.0;
+constexpr double kRecoveryTurnoverTrackingDeg = 25.0;
+constexpr double kRecoverySwingAngleRateDeg = 360.0;
+constexpr double kRecoverySwingFinishRateDeg = 90.0;
+constexpr double kRecoverySwingFinishArcDeg = 45.0;
 constexpr double kRecoveryDrawbackAngleRateDeg = 200.0;
 constexpr double kRecoveryExtendLegRate = 1.2;
 constexpr double kRecoveryEscapeLegRate = 1.8;
@@ -40,6 +40,7 @@ constexpr uint32_t kRecoveryUprightHoldMs = 50;
 constexpr uint32_t kRecoveryTurnoverSettleHoldMs = 25;
 constexpr uint32_t kRecoveryReadyHoldMs = 50;
 constexpr uint32_t kRecoveryTurnoverTimeoutMs = 4000;
+constexpr uint32_t kRecoveryYawFrontTimeoutMs = 3000;
 constexpr uint32_t kRecoverySwingTimeoutMs = 2500;
 constexpr uint32_t kRecoveryDrawbackTimeoutMs = 1500;
 constexpr uint32_t kRecoveryMaximumTurnoverReversals = 3;
@@ -169,10 +170,30 @@ void RecoveryController::UpdatePhase(const ChassisCycleInput &input,
                     EnterPhase(RecoveryPhase::kFailed, input);
                 }
             } else if (upright_projection >= kRecoveryTurnoverHoldProjection) {
-                // 车体已直立时跳过翻身，仍执行完整的预摆和收腿。
-                EnterPhase(gimbal.available ? RecoveryPhase::kYawFront
-                                            : RecoveryPhase::kSwing,
-                           input);
+                const bool upright_short_leg_ready =
+                    std::abs(input.pitch) < kRecoveryPitchLimit &&
+                    std::abs(input.roll) < kRecoveryRollLimit &&
+                    input.leg.left.length <= 0.19 &&
+                    input.leg.right.length <= 0.19 &&
+                    std::abs(input.leg.left.length - input.leg.right.length) < 0.04 &&
+                    std::abs(std::remainder(
+                        input.leg.left.angle - input.leg.right.angle, kTwoPi)) <
+                        20.0 * kDegToRad &&
+                    std::abs(std::remainder(
+                        input.leg.left.angle - input.pitch, kTwoPi)) <
+                        45.0 * kDegToRad &&
+                    std::abs(std::remainder(
+                        input.leg.right.angle - input.pitch, kTwoPi)) <
+                        45.0 * kDegToRad;
+                if (upright_short_leg_ready) {
+                    // 短腿直立状态下重使能：跳过 kSwing 避免猛伸腿把车向后蹬翻。
+                    EnterPhase(RecoveryPhase::kDrawBack, input);
+                } else {
+                    // 车体已直立但腿未收短或未归位时跳过翻身，执行预摆和收腿。
+                    EnterPhase(gimbal.available ? RecoveryPhase::kYawFront
+                                                : RecoveryPhase::kSwing,
+                               input);
+                }
             } else {
                 EnterPhase(RecoveryPhase::kTurnOver, input);
             }
@@ -185,6 +206,9 @@ void RecoveryController::UpdatePhase(const ChassisCycleInput &input,
             if (!gimbal.available ||
                 (gimbal.aligned && gimbal.safe_for_leg_motion)) {
                 EnterPhase(RecoveryPhase::kSwing, input);
+            } else if (phase_elapsed_s_ >=
+                       static_cast<double>(kRecoveryYawFrontTimeoutMs) * 0.001) {
+                EnterPhase(RecoveryPhase::kFailed, input);
             }
             break;
         case RecoveryPhase::kSwing:
@@ -267,10 +291,19 @@ void RecoveryController::UpdateTurnOver(const ChassisCycleInput &input,
     if (turnover_stuck_elapsed_s_ >=
         static_cast<double>(kRecoveryStuckTimeoutMs) * 0.001) {
         turnover_stuck_elapsed_s_ = 0.0;
-        turnover_direction_ = -turnover_direction_;
-        ResetTurnoverAlignment(input);
-        if (++turnover_reversals_ > kRecoveryMaximumTurnoverReversals) {
-            EnterPhase(RecoveryPhase::kFailed, input);
+        if (!turnover_aligned_) {
+            // 双腿被车体压住导致居中对齐停滞时，直接进入扫腿阶段释放力矩脱困。
+            const double left = input.leg.left.angle;
+            const double diff = std::remainder(input.leg.right.angle - left, kTwoPi);
+            turnover_angle_ = std::remainder(left + 0.5 * diff, kTwoPi);
+            leg_angle_reference_ = {turnover_angle_, turnover_angle_};
+            turnover_aligned_ = true;
+        } else {
+            turnover_direction_ = -turnover_direction_;
+            ResetTurnoverAlignment(input);
+            if (++turnover_reversals_ > kRecoveryMaximumTurnoverReversals) {
+                EnterPhase(RecoveryPhase::kFailed, input);
+            }
         }
     }
     upright_elapsed_s_ = upright_detected ? upright_elapsed_s_ + dt : upright_elapsed_s_ * 0.5;

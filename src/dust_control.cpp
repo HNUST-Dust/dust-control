@@ -259,11 +259,19 @@ void DustControl::CreateChassis() {
                 }
             }
         }
+        devices.read_gimbal_yaw = [this]() -> chassis::GimbalYawObservation {
+            if (!gimbal_) {
+                return {};
+            }
+            const auto st = gimbal_->state();
+            return {true, st.yaw.fresh && st.yaw.feedback.valid,
+                    st.yaw.feedback.position_rad};
+        };
         chassis_ = std::make_unique<chassis::ChassisRuntime>(
             control, motors,
             dust_control::chassis::InputDeadlines{
                 motors.freshness_us, imu_.freshness_us, remote_.freshness_us},
-            devices, chassis_config_);
+            std::move(devices), chassis_config_);
     }
 }
 
@@ -319,6 +327,16 @@ void DustControl::CreateGimbal() {
             devices.remote = &dta1->wfly_sbus_decoder();
         }
     }
+    devices.read_recovery_directive =
+        [this]() -> gimbal::GimbalRecoveryDirective {
+            if (!chassis_) {
+                return {};
+            }
+            return {static_cast<gimbal::GimbalRecoveryAlignMode>(
+                        chassis_->gimbal_recovery_mode()),
+                    chassis_config_.gimbal_follow_yaw_zero_rad,
+                    chassis_config_.gimbal_follow_yaw_sign};
+        };
     gimbal_ = std::make_unique<gimbal::GimbalRuntime>(options,
                                                       std::move(devices));
 }

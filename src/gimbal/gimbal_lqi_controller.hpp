@@ -288,6 +288,84 @@ class GimbalLqiController {
                            pitch_motor, yaw_motor, dt_s);
     }
 
+    // 底盘恢复/翻身期间的编码器柔顺回中模式（不依赖世界 IMU，无积分饱和，保护电机）：
+    //   - kSoftAlignLow  : 翻倒可能压地，Yaw 极小力矩(±1.2 N·m)温和拉向正前方，Pitch 纯软阻尼(±0.8 N·m)；
+    //   - kSoftAlignReady: 机身已正立准备摆腿，Yaw 温和回中(±2.2 N·m)锁定正前方，Pitch 轻柔水平(±1.8 N·m)。
+    GimbalLqiOutput UpdateSoftRecoveryAlign(bool remote_fresh,
+                                            const input::RemoteInputState& remote,
+                                            GimbalRecoveryAlignMode mode,
+                                            double yaw_zero_rad,
+                                            double yaw_sign,
+                                            const GimbalMotorState& pitch_motor,
+                                            const GimbalMotorState& yaw_motor) {
+        Reset();  // 始终复位 LQI 积分与 LESO，退出恢复瞬间无冲击重锁 IMU 姿态。
+        GimbalLqiOutput out{};
+        if (!remote_fresh || !remote.robot_enable) {
+            return out;
+        }
+        const bool low_torque = (mode == GimbalRecoveryAlignMode::kSoftAlignLow);
+        const double yaw_kp = low_torque ? 3.5 : 6.0;
+        const double yaw_kd = low_torque ? 0.25 : 0.35;
+        const double yaw_lim = low_torque ? 1.2 : 2.2;
+        const double sign_y = (yaw_sign < 0.0) ? -1.0 : 1.0;
+
+        if (yaw_motor.fresh && yaw_motor.feedback.valid) {
+            if (yaw_motor.feedback.enabled) {
+                const double err_y = WrapAngleRad(
+                    sign_y * (yaw_motor.feedback.position_rad - yaw_zero_rad));
+                const double vel_y = sign_y * yaw_motor.feedback.velocity_rad_s;
+                const double tau_y = std::clamp(-(yaw_kp * err_y + yaw_kd * vel_y),
+                                                -yaw_lim, yaw_lim);
+                const double motor_tau = sign_y * tau_y;
+                out.yaw.mode = devices::MotorMode::kTorque;
+                out.yaw.torque_nm = static_cast<float>(motor_tau);
+                out.yaw_torque_nm = motor_tau;
+                out.yaw_target_rad = yaw_zero_rad;
+                out.active = true;
+            } else if (yaw_motor.control_status == 0U) {
+                out.yaw.mode = devices::MotorMode::kEnable;
+                out.active = true;
+            } else {
+                out.yaw.mode = devices::MotorMode::kDisable;
+            }
+        } else {
+            out.yaw.mode = devices::MotorMode::kDisable;
+        }
+
+        if (pitch_motor.fresh && pitch_motor.feedback.valid) {
+            if (pitch_motor.feedback.enabled) {
+                const double sign_p = config_.pitch.motor_sign;
+                const double pos_p = sign_p * pitch_motor.feedback.position_rad;
+                const double vel_p = sign_p * pitch_motor.feedback.velocity_rad_s;
+                double tau_p = 0.0;
+                if (low_torque) {
+                    // 翻倒时重力方向可能反向，仅给轻阻尼缓冲，绝不顶地面。
+                    tau_p = std::clamp(-0.25 * vel_p, -0.8, 0.8);
+                } else {
+                    const double tau_g =
+                        config_.pitch_gravity_cos_nm * std::cos(pos_p) +
+                        config_.pitch_gravity_sin_nm * std::sin(pos_p);
+                    tau_p = std::clamp(-(5.0 * pos_p + 0.35 * vel_p) + tau_g,
+                                       -1.8, 1.8);
+                }
+                const double motor_tau = sign_p * tau_p;
+                out.pitch.mode = devices::MotorMode::kTorque;
+                out.pitch.torque_nm = static_cast<float>(motor_tau);
+                out.pitch_torque_nm = motor_tau;
+                out.pitch_target_rad = 0.0;
+                out.active = true;
+            } else if (pitch_motor.control_status == 0U) {
+                out.pitch.mode = devices::MotorMode::kEnable;
+                out.active = true;
+            } else {
+                out.pitch.mode = devices::MotorMode::kDisable;
+            }
+        } else {
+            out.pitch.mode = devices::MotorMode::kDisable;
+        }
+        return out;
+    }
+
     const GimbalLqiConfig& config() const {
         return config_;
     }

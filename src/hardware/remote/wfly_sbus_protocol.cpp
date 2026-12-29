@@ -195,8 +195,11 @@ void WflySbusDecoder::DecodeFrame(uint64_t receive_us) {
                 remote.chassis_x = normalized(decoded.msg[2]);
                 remote.chassis_rotate = normalized(decoded.msg[3]);
                 if (ch4 == 0) {
+                    // (ch4==0, ch5==1/2): 云台+底盘同控，底盘 Yaw 自动跟随云台朝向（屏蔽 ch3 独立转向）。
                     remote.yaw_angle = normalized(decoded.msg[0]);
                     remote.pitch_angle = normalized(decoded.msg[1]);
+                    remote.chassis_rotate = 0.0F;
+                    remote.follow_gimbal = true;
                 }
                 if (ch4 == 1) {
                     remote.leg_length_delta = normalized(decoded.msg[1]);

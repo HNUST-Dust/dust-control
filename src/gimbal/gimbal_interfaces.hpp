@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 #include "concurrency/thread.hpp"
@@ -50,11 +51,24 @@ class GimbalCanPort {
     virtual void ClearCommands() = 0;
 };
 
+enum class GimbalRecoveryAlignMode : uint8_t {
+    kNormal = 0U,
+    kSoftAlignLow,    // 翻倒/翻身期（可能压地）：小力矩柔顺回正 Yaw + Pitch 软阻尼
+    kSoftAlignReady,  // 直立预摆期：温和编码器回中锁定正前方（防摆腿碰撞云台）
+};
+
+struct GimbalRecoveryDirective {
+    GimbalRecoveryAlignMode mode = GimbalRecoveryAlignMode::kNormal;
+    double yaw_zero_rad = 0.0;
+    double yaw_sign = 1.0;
+};
+
 struct GimbalDevices {
     std::shared_ptr<GimbalCanPort> can_port;
     const devices::OnboardImu* onboard_imu = nullptr;
     const devices::WflySbusDecoder* remote = nullptr;
     const devices::Hi91Imu* gimbal_imu = nullptr;
+    std::function<GimbalRecoveryDirective()> read_recovery_directive;
 };
 
 struct GimbalMotorState {
