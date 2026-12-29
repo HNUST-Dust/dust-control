@@ -68,4 +68,18 @@ int main() {
     policy.Apply(ChassisControlState::kRecovery, 0, input, output);
     assert(output.motor_targets[0].torque_nm == 0);
     assert(output.motor_targets[1].torque_nm == 0);
+
+    // 架空辨识开关：平衡状态轮目标保持力矩模式但强制为零，关节输出不受影响。
+    ChassisConfig suspended_config{};
+    suspended_config.suspended_wheel_output_disabled = true;
+    ChassisOutputPolicy suspended_policy(suspended_config);
+    output.joint_control_active = true;
+    output.physical_wheel_torque = {.123, -.456};
+    output.joint_torque = {};
+    output.joint_torque.left.b = 1.5;
+    suspended_policy.Apply(ChassisControlState::kBalance, 0, input, output);
+    assert(output.motor_targets[0].mode == dust_control::devices::MotorMode::kTorque);
+    assert(output.motor_targets[0].torque_nm == 0);
+    assert(output.motor_targets[1].torque_nm == 0);
+    assert(output.motor_targets[2].mode == dust_control::devices::MotorMode::kTorque);
 }

@@ -88,6 +88,8 @@ struct ChassisConfig {
     double single_support_roll_force_limit = 0.0;
     double joint_torque_limit = 54.0;
     double tilt_cutoff_deg = 75.0;
+    // 仅用于架空台架辨识：平衡/腾空/跳跃状态下轮电机强制零力矩，腿部控制不变。
+    bool suspended_wheel_output_disabled = false;
     double liftoff_min_leg_length_m = 0.17;
     std::optional<double> liftoff_max_leg_length_m;
     bool IsSupportForceLegLengthTrusted(double length) const;

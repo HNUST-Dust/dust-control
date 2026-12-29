@@ -147,7 +147,9 @@ bool ChassisOutputPolicy::Apply(ChassisControlState state, uint32_t loop_ticks,
         case ChassisControlState::kJump:
             SetJointTargets(targets, dust_control::devices::MotorMode::kTorque,
                             output.joint_torque);
-            SetWheelTargets(targets, output.physical_wheel_torque);
+            SetWheelTargets(targets, config_.suspended_wheel_output_disabled
+                                         ? SidePair<double>{}
+                                         : output.physical_wheel_torque);
             return false;
     }
 

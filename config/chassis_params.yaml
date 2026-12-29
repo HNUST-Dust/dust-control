@@ -37,12 +37,12 @@ stool:
 gas_spring:
   # 标称推力、一阶行程刚度及 CAD 铰点。F(L) = F_ref + k * (L_ref - L)，k=0 退化为常值推力。
   # 可通过 tools/capture_gas_spring_identification.py 与 tools/identify_gas_spring.py 实机辨识后回填。
-  left_spring_force_n: 300.0
-  right_spring_force_n: 300.0
-  left_spring_stiffness_n_per_m: 0.0
-  right_spring_stiffness_n_per_m: 0.0
-  left_spring_reference_length_m: 0.0
-  right_spring_reference_length_m: 0.0
+  left_spring_force_n: 410.0
+  right_spring_force_n: 430.0
+  left_spring_stiffness_n_per_m: 1280.0
+  right_spring_stiffness_n_per_m: 1900.0
+  left_spring_reference_length_m: 0.168855
+  right_spring_reference_length_m: 0.168855
   spring_upper_along_ag_m: 0.01315673
   left_spring_upper_offset_m: 0.04303371
   right_spring_upper_offset_m: -0.04303371

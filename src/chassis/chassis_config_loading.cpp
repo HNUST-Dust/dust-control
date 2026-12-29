@@ -62,7 +62,8 @@ ChassisConfig LoadChassisConfig(const std::string& file) {
                  {"force_limit_n", "integral_force_limit_n", "leg_length_kd",
                   "leg_length_ki", "leg_length_kp"});
     ValidateKeys(root["actuator"], {"joint_torque_limit_nm"});
-    ValidateKeys(root["safety"], {"tilt_cutoff_deg"});
+    ValidateKeys(root["safety"], {"tilt_cutoff_deg"},
+                 {"suspended_wheel_output_disabled"});
     ValidateKeys(root["hardware"], {"left", "right"});
     ValidateKeys(root["hardware"]["left"], {"leg_angle_offset_rad"});
     ValidateKeys(root["hardware"]["right"], {"leg_angle_offset_rad"});
@@ -176,6 +177,9 @@ ChassisConfig LoadChassisConfig(const std::string& file) {
     config.joint_torque_limit =
         root["actuator"]["joint_torque_limit_nm"].as<double>();
     config.tilt_cutoff_deg = root["safety"]["tilt_cutoff_deg"].as<double>();
+    if (const auto value = root["safety"]["suspended_wheel_output_disabled"]) {
+        config.suspended_wheel_output_disabled = value.as<bool>();
+    }
     config.length_ab = root["mechanics"]["leg_geometry_m"]["ab"].as<double>();
     config.length_bc = root["mechanics"]["leg_geometry_m"]["bc"].as<double>();
     config.length_cd = root["mechanics"]["leg_geometry_m"]["cd"].as<double>();

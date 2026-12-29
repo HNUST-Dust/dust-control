@@ -217,8 +217,9 @@ def spring_length_at_leg_pose(side: str, leg_length_m: float, geom: dict,
                  else calibrated_angle_rad + offset)
     target_hx = leg_length_m * math.sin(raw_angle)
     target_hz = -leg_length_m * math.cos(raw_angle)
-    for sd in range(-3, 4):
-        for sb in range(-3, 4):
+    seeds = sorted(((sd, sb) for sd in range(-3, 4) for sb in range(-3, 4)),
+                   key=lambda pair: (pair[0] * pair[0] + pair[1] * pair[1], abs(pair[0]), abs(pair[1])))
+    for sd, sb in seeds:
             sol = inverse_kinematics(target_hx, target_hz, hw['branch'], geom, float(sd), float(sb))
             if sol is not None:
                 kin = leg_kinematics_and_spring(side, sol[1], sol[0], 0.0, 0.0, geom)
@@ -342,7 +343,9 @@ def identify_side(records: list[dict], side: str, geom: dict, leg_samples: list[
                   leg_mass_kg: float, mode: str, ref_leg_length_m: float,
                   vel_deadband_m_s: float, min_lever_arm_m_per_rad: float,
                   max_joint_speed_rad_s: float, require_torque_mode: bool,
-                  ignore_imu: bool):
+                  ignore_imu: bool, min_spring_speed_m_s: float = 0.0,
+                  min_leg_length_m: float | None = None,
+                  max_leg_length_m: float | None = None):
     side_idx = 0 if side == 'left' else 1
     fresh_key = 'left_leg_fresh' if side == 'left' else 'right_leg_fresh'
     q_b_idx, q_d_idx = side_idx * 2, side_idx * 2 + 1
@@ -376,6 +379,12 @@ def identify_side(records: list[dict], side: str, geom: dict, leg_samples: list[
 
         kin = leg_kinematics_and_spring(side, q_b, q_d, dq_b, dq_d, geom)
         if kin is None:
+            continue
+        if abs(kin['spring_velocity_m_s']) < min_spring_speed_m_s:
+            continue
+        if min_leg_length_m is not None and kin['leg_length_m'] < min_leg_length_m:
+            continue
+        if max_leg_length_m is not None and kin['leg_length_m'] > max_leg_length_m:
             continue
         g_db = kin['g_spring_db']
         if float(np.linalg.norm(g_db)) < min_lever_arm_m_per_rad:
@@ -538,6 +547,12 @@ def main():
                         help='Nominal standing leg length used to define L_ref (default: 0.22 m)')
     parser.add_argument('--vel-deadband', type=float, default=0.002,
                         help='Spring velocity deadband (m/s) for Coulomb sign transition')
+    parser.add_argument('--min-spring-speed', type=float, default=0.005,
+                        help='Minimum |dL_s/dt| (m/s) to exclude static stiction pauses (default: 0.005)')
+    parser.add_argument('--min-leg-length', type=float, default=None,
+                        help='Optional lower leg length bound (m) to exclude lower stop')
+    parser.add_argument('--max-leg-length', type=float, default=None,
+                        help='Optional upper leg length bound (m) to exclude upper stop')
     parser.add_argument('--min-lever-arm', type=float, default=1.0e-3,
                         help='Minimum ||dL_s/dq|| (m/rad) to include a sample')
     parser.add_argument('--max-joint-speed', type=float, default=6.0,
@@ -567,6 +582,9 @@ def main():
             max_joint_speed_rad_s=args.max_joint_speed,
             require_torque_mode=not args.allow_any_mode,
             ignore_imu=args.ignore_imu,
+            min_spring_speed_m_s=args.min_spring_speed,
+            min_leg_length_m=args.min_leg_length,
+            max_leg_length_m=args.max_leg_length,
         )
 
     for side in ('left', 'right'):
