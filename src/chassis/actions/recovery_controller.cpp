@@ -15,10 +15,10 @@ constexpr double kRecoveryUprightAccelThresholdG = 0.4;
 constexpr double kRecoveryMaximumLegLength = 0.33;
 constexpr double kRecoveryMinimumLegLength = 0.15;
 constexpr double kRecoverySwingTheta = 1.45;
-constexpr double kRecoveryTurnoverAlignmentRateDeg = 140.0;
-constexpr double kRecoveryTurnoverSweepRateDeg = 360.0;
-constexpr double kRecoveryTurnoverGimbalYieldRateDeg = 160.0;
-constexpr double kRecoveryTurnoverApproachRateDeg = 100.0;
+constexpr double kRecoveryTurnoverAlignmentRateDeg = 100.0;
+constexpr double kRecoveryTurnoverSweepRateDeg = 220.0;
+constexpr double kRecoveryTurnoverGimbalYieldRateDeg = 110.0;
+constexpr double kRecoveryTurnoverApproachRateDeg = 70.0;
 constexpr double kRecoveryTurnoverSlowProjection = -0.10;
 constexpr double kRecoveryTurnoverHoldProjection = 0.68;
 constexpr double kRecoveryTurnoverUprightProjection = 0.84;
@@ -41,13 +41,13 @@ constexpr double kRecoveryTurnoverStuckSpeedDeg = 35.0;
 constexpr double kRecoverySwingStuckSpeedDeg = 15.0;
 constexpr uint32_t kRecoveryStuckTimeoutMs = 600;
 constexpr uint32_t kRecoveryTurnoverGimbalPinnedMs = 350;
-constexpr uint32_t kRecoveryTurnoverGimbalYieldMaxMs = 3000;
+constexpr uint32_t kRecoveryTurnoverGimbalYieldMaxMs = 6000;
 constexpr uint32_t kRecoveryInitAccelTimeoutMs = 250;
 constexpr uint32_t kRecoveryUprightHoldMs = 50;
 constexpr uint32_t kRecoveryTurnoverHoldEscapeMs = 350;
 constexpr uint32_t kRecoveryTurnoverSettleHoldMs = 25;
 constexpr uint32_t kRecoveryReadyHoldMs = 50;
-constexpr uint32_t kRecoveryTurnoverTimeoutMs = 6000;
+constexpr uint32_t kRecoveryTurnoverTimeoutMs = 8000;
 constexpr uint32_t kRecoveryYawFrontTimeoutMs = 3000;
 constexpr uint32_t kRecoverySwingTimeoutMs = 4000;
 constexpr uint32_t kRecoveryDrawbackTimeoutMs = 2000;
@@ -389,31 +389,31 @@ void RecoveryController::UpdateTurnOver(const ChassisCycleInput &input,
                     turnover_direction_ = -turnover_direction_;
                     ++turnover_reversals_;
                 }
-                if (phase_elapsed_s_ <
-                    static_cast<double>(kRecoveryTurnoverGimbalYieldMaxMs) * 0.001) {
-                    const bool gimbal_sideways =
-                        abs_yaw > safe_yaw && abs_yaw < (0.5 * kTwoPi - safe_yaw);
-                    const double next_angle = std::remainder(
-                        turnover_angle_ + turnover_direction_ * rate * kDegToRad * dt,
-                        kTwoPi);
-                    const double next_abs = std::abs(next_angle);
-                    // 仅阻止继续深入云台上方干涉区（或穿越正上方 ±180°）；反向撤离干涉区立即放行。
-                    const bool moving_into_upper_arc =
-                        next_abs >= upper_arc &&
-                        (next_abs > cur_abs || cur_abs >= 165.0 * kDegToRad);
-                    if (gimbal_sideways && moving_into_upper_arc) {
-                        // 云台仍横在底盘侧面时，禁止大腿继续扫入机身侧上方干涉区，等待云台回正；
-                        // 若云台被地面压死无法自主转动，立即反向扫腿先撑起车头给云台脱压，绝不硬撞。
-                        rate = 0.0;
-                        gimbal_sideways_hold = true;
-                    } else {
-                        const double target_yaw =
-                            (turnover_direction_ > 0) ? (0.5 * kTwoPi) : 0.0;
-                        const double yaw_err = std::abs(
-                            std::remainder(gimbal.rel_yaw_rad - target_yaw, kTwoPi));
-                        if (yaw_err > safe_yaw) {
-                            rate = std::min(rate, kRecoveryTurnoverGimbalYieldRateDeg);
-                        }
+                const bool gimbal_sideways =
+                    abs_yaw > safe_yaw && abs_yaw < (0.5 * kTwoPi - safe_yaw);
+                const double next_angle = std::remainder(
+                    turnover_angle_ + turnover_direction_ * rate * kDegToRad * dt,
+                    kTwoPi);
+                const double next_abs = std::abs(next_angle);
+                // 仅阻止继续深入云台上方干涉区（或穿越正上方 ±180°）；反向撤离干涉区立即放行。
+                // 硬防撞护栏不受限速超时影响，只要云台仍在侧向就绝不允许大腿强行扫入干涉区。
+                const bool moving_into_upper_arc =
+                    next_abs >= upper_arc &&
+                    (next_abs > cur_abs || cur_abs >= 165.0 * kDegToRad);
+                if (gimbal_sideways && moving_into_upper_arc) {
+                    // 云台仍横在底盘侧面时，禁止大腿继续扫入机身侧上方干涉区，等待云台回正；
+                    // 若云台被地面压死无法自主转动，立即反向扫腿先撑起车头给云台脱压，绝不硬撞。
+                    rate = 0.0;
+                    gimbal_sideways_hold = true;
+                } else if (phase_elapsed_s_ <
+                           static_cast<double>(kRecoveryTurnoverGimbalYieldMaxMs) *
+                               0.001) {
+                    const double target_yaw =
+                        (turnover_direction_ > 0) ? (0.5 * kTwoPi) : 0.0;
+                    const double yaw_err = std::abs(
+                        std::remainder(gimbal.rel_yaw_rad - target_yaw, kTwoPi));
+                    if (yaw_err > safe_yaw) {
+                        rate = std::min(rate, kRecoveryTurnoverGimbalYieldRateDeg);
                     }
                 }
             }

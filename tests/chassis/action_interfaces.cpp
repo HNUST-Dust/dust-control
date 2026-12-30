@@ -102,7 +102,7 @@ void RecoveryPaths(bool trace) {
         bool terminal = false;
         unsigned swing_ticks = 0;
         visited[size_t(recovery.phase())] = true;
-        for (unsigned tick = 0; tick < 6500; ++tick) {
+        for (unsigned tick = 0; tick < 8500; ++tick) {
             input.imu.vertical_accel_g = 1;
             if (scenario == Scenario::kInvalidAcceleration) {
                 input.imu.vertical_accel_g = 0;
@@ -195,7 +195,7 @@ void RecoveryTurnoverBrakingAndSwing() {
     const double start = recovery.leg_angle_reference().left;
     recovery.Update(input);
     const double sweep = recovery.leg_angle_reference().left;
-    assert(std::abs(sweep - start + 360.0 * kDegToRad * input.dt) < 1e-9);
+    assert(std::abs(sweep - start + 220.0 * kDegToRad * input.dt) < 1e-9);
     assert(sweep == recovery.leg_angle_reference().right);
 
     input.roll = 70.0 * kDegToRad;
@@ -204,7 +204,7 @@ void RecoveryTurnoverBrakingAndSwing() {
     recovery.Update(input);
     const double approach_rate = -(recovery.leg_angle_reference().left - sweep) /
                                  (kDegToRad * input.dt);
-    assert(approach_rate > 100.0 && approach_rate < 360.0);
+    assert(approach_rate > 70.0 && approach_rate < 220.0);
 
     input.roll = 15.0 * kDegToRad;
     input.roll_rate = 180.0 * kDegToRad;
@@ -982,7 +982,7 @@ int main(int argc, char** argv) {
         const double start = recovery.leg_angle_reference().left;
         recovery.Update(input, gimbal);
         const double delta = recovery.leg_angle_reference().left - start;
-        assert(std::abs(delta - 160.0 * kDegToRad * input.dt) < 1e-9);
+        assert(std::abs(delta - 110.0 * kDegToRad * input.dt) < 1e-9);
 
         // 头朝侧方但 pitch>=0 时，翻身选 dir=-1（经后侧翻配合头转0°）并同样限速等待避让。
         recovery.Reset();
@@ -993,7 +993,23 @@ int main(int argc, char** argv) {
         const double start_neg = recovery.leg_angle_reference().left;
         recovery.Update(input, gimbal);
         const double delta_neg = recovery.leg_angle_reference().left - start_neg;
-        assert(std::abs(delta_neg + 160.0 * kDegToRad * input.dt) < 1e-9);
+        assert(std::abs(delta_neg + 110.0 * kDegToRad * input.dt) < 1e-9);
+
+        // 即使超过 6s 限速超时，只要云台仍横在侧向，防撞护栏仍必须阻挡大腿扫入 >=95° 干涉区。
+        recovery.Reset();
+        input.roll = 180.0 * kDegToRad;
+        input.pitch = 60.0 * kDegToRad;
+        input.imu.vertical_accel_g = -0.5;
+        SetPose(input, 0.33, 0.33, 29.0 * kDegToRad, 29.0 * kDegToRad);
+        for (int tick = 0; tick < 7000; ++tick) {
+            const auto res = recovery.Update(input, gimbal);
+            assert(res.phase == chassis::RecoveryPhase::kTurnOver);
+            const double ref_l = recovery.leg_angle_reference().left;
+            assert(std::abs(ref_l) <= 96.0 * kDegToRad);
+            SetPose(input, 0.33, 0.33, ref_l, ref_l);
+            input.leg.left.angle_rate = 1.0;
+            input.leg.right.angle_rate = 1.0;
+        }
     }
     {
         // kYawFront 在云台未对齐时必须阻塞摆腿，超时 3s 安全进入 kFailed。
