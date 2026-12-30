@@ -31,6 +31,9 @@ class ChassisController {
     const RecoveryController& recovery_controller() const {
         return recovery_controller_;
     }
+    const ChassisConfig& config() const {
+        return config_;
+    }
 
    private:
     void UpdateControlState(const ChassisCycleInput &);

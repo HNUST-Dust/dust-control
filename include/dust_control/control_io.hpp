@@ -110,6 +110,7 @@ struct RecoveryObservation {
     double upright_elapsed_s = 0.0;
     std::array<double, 2> target_leg_angle_rad{};
     std::array<double, 2> actual_leg_angle_rad{};
+    int turnover_direction = -1;
 };
 
 struct ChassisObservation {
@@ -137,6 +138,7 @@ struct ChassisObservation {
     std::array<double, 2> longitudinal_leg_force_n{};
     std::optional<RecoveryObservation> recovery{};
     std::optional<std::uint8_t> jump_phase{};
+    std::uint8_t gimbal_recovery_mode = 0;
 };
 
 struct ControlOutput {

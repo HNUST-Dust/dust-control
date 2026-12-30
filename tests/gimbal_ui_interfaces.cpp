@@ -517,8 +517,8 @@ void TestRemoteFrictionFeederControl() {
         true, en_rc, gimbal::GimbalRecoveryAlignMode::kSoftAlignLow,
         0.0, 1.0, p_mot, y_mot);
     assert(low.active && low.yaw.mode == dust_control::devices::MotorMode::kTorque);
-    assert(low.yaw_torque_nm < -1.1 && low.yaw_torque_nm >= -1.201);
-    assert(low.pitch_torque_nm < -0.4 && low.pitch_torque_nm >= -0.801);
+    assert(low.yaw_torque_nm < -2.7 && low.yaw_torque_nm >= -2.801);
+    assert(low.pitch_torque_nm < -4.4 && low.pitch_torque_nm >= -4.501);
     const auto ready = soft_ctrl.UpdateSoftRecoveryAlign(
         true, en_rc, gimbal::GimbalRecoveryAlignMode::kSoftAlignReady,
         0.0, 1.0, p_mot, y_mot);
@@ -887,7 +887,8 @@ void TestGimbalLqiController() {
     }
     assert(std::abs(steady_out.yaw_torque_nm - steady_out.yaw_leso_nm) < 0.05);
 
-    // 5b. Soft recovery rear-pivot align (kSoftAlignLowRear): drives yaw toward pi with <=1.2 Nm.
+    // 5b. Soft recovery rear-pivot align (kSoftAlignLowRear): drives yaw toward pi with <=2.8 Nm
+    // and tucks pitch toward chassis stop (-0.45 rad) with <=3.5 Nm.
     {
         GimbalLqiController ctrl_rec(cfg);
         GimbalMotorState ym_rec = yaw_m;
@@ -899,8 +900,8 @@ void TestGimbalLqiController() {
             true, remote, dust_control::gimbal::GimbalRecoveryAlignMode::kSoftAlignLowRear,
             0.0, 1.0, pm_rec, ym_rec);
         assert(rec_out.active);
-        assert(rec_out.yaw_torque_nm > 0.5 && rec_out.yaw_torque_nm <= 1.2 + 1e-6);
-        assert(std::abs(rec_out.pitch_torque_nm) <= 0.8 + 1e-6);
+        assert(rec_out.yaw_torque_nm > 1.0 && rec_out.yaw_torque_nm <= 2.8 + 1e-6);
+        assert(std::abs(rec_out.pitch_torque_nm) <= 4.5 + 1e-6);
     }
 
     // 6. Stale IMU -> immediate safe kDisable.

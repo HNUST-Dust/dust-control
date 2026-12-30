@@ -128,12 +128,42 @@ void ChassisRuntime::Run() {
             &sample.input);
         uint8_t rec_mode = 0U;
         const auto st = controller_.state();
+        const bool has_rel_yaw = sample.input.gimbal_available &&
+                                 sample.input.gimbal_yaw_valid &&
+                                 std::isfinite(sample.input.gimbal_yaw_rad);
+        const double rel_yaw =
+            has_rel_yaw
+                ? std::remainder(
+                      controller_.config().gimbal_follow_yaw_sign *
+                          (sample.input.gimbal_yaw_rad -
+                           controller_.config().gimbal_follow_yaw_zero_rad),
+                      chassis_config::kTwoPi)
+                : 0.0;
+        const double abs_yaw = std::abs(rel_yaw);
+        const auto preferred_fallen_rec_mode = [&]() -> uint8_t {
+            if (has_rel_yaw &&
+                (abs_yaw > 120.0 * chassis_config::kDegToRad ||
+                 (abs_yaw >= 60.0 * chassis_config::kDegToRad &&
+                  sample.input.pitch < 0.0))) {
+                return 3U;
+            }
+            return 1U;
+        };
         if (st == ChassisControlState::kTiltFault) {
-            rec_mode = 1U;
+            rec_mode = preferred_fallen_rec_mode();
+        } else if (st == ChassisControlState::kDmArming ||
+                   st == ChassisControlState::kWaitingFeedback) {
+            const double upright_proj =
+                sample.input.imu_fresh
+                    ? std::cos(sample.input.pitch) * std::cos(sample.input.roll)
+                    : 1.0;
+            if (std::isfinite(upright_proj) && upright_proj < 0.68) {
+                rec_mode = preferred_fallen_rec_mode();
+            }
         } else if (st == ChassisControlState::kRecovery) {
             const auto phase = controller_.recovery_controller().phase();
             if (phase == RecoveryPhase::kInit) {
-                rec_mode = 1U;
+                rec_mode = preferred_fallen_rec_mode();
             } else if (phase == RecoveryPhase::kTurnOver) {
                 rec_mode =
                     (controller_.recovery_controller().turnover_direction() > 0)
@@ -143,6 +173,30 @@ void ChassisRuntime::Run() {
                        phase == RecoveryPhase::kSwing ||
                        phase == RecoveryPhase::kDrawBack) {
                 rec_mode = 2U;
+            }
+        }
+        if (rec_mode == 1U || rec_mode == 3U) {
+            if (sample.input.imu_fresh) {
+                if (rec_mode == 1U &&
+                    sample.input.pitch < -18.0 * chassis_config::kDegToRad) {
+                    rec_mode = 3U;
+                } else if (rec_mode == 3U &&
+                           sample.input.pitch > 18.0 * chassis_config::kDegToRad) {
+                    rec_mode = 1U;
+                }
+            }
+            const double max_leg_abs = std::max(
+                std::abs(std::remainder(sample.input.leg.left.angle,
+                                        chassis_config::kTwoPi)),
+                std::abs(std::remainder(sample.input.leg.right.angle,
+                                        chassis_config::kTwoPi)));
+            if (has_rel_yaw && max_leg_abs > 100.0 * chassis_config::kDegToRad) {
+                if (rec_mode == 3U && abs_yaw < 60.0 * chassis_config::kDegToRad) {
+                    rec_mode = 1U;
+                } else if (rec_mode == 1U &&
+                           abs_yaw > 120.0 * chassis_config::kDegToRad) {
+                    rec_mode = 3U;
+                }
             }
         }
         gimbal_recovery_mode_.store(rec_mode, std::memory_order_release);

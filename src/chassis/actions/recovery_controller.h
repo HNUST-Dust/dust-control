@@ -84,7 +84,11 @@ class RecoveryController {
     double ready_elapsed_s_ = 0.0;
     double upright_elapsed_s_ = 0.0;
     double turnover_settled_elapsed_s_ = 0.0;
+    double turnover_hold_elapsed_s_ = 0.0;
     double turnover_stuck_elapsed_s_ = 0.0;
+    double turnover_gimbal_hold_elapsed_s_ = 0.0;
+    double turnover_gimbal_hold_start_yaw_ = 0.0;
+    double turnover_gimbal_hold_start_pitch_ = 0.0;
     double turnover_angle_ = 0.0;
     bool turnover_aligned_ = false;
     bool turnover_upright_hold_ = false;

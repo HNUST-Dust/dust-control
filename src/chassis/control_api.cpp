@@ -119,6 +119,14 @@ ControlOutput Controller::Tick(const ControlInput& frame) {
         input.remote.jump = request->jump;
     }
     input.remote_disable_pose = !input.remote.robot_enable;
+    if (const auto& yaw = frame.gimbal.yaw) {
+        input.gimbal_available = true;
+        if (yaw->sampled_at_us != 0 && yaw->sampled_at_us <= frame.now_us &&
+            std::isfinite(yaw->position_rad)) {
+            input.gimbal_yaw_valid = true;
+            input.gimbal_yaw_rad = yaw->position_rad;
+        }
+    }
 
     chassis::ChassisCycleInput observed{};
     const auto output = impl_->chassis_controller.Tick(
@@ -151,12 +159,85 @@ ControlOutput Controller::Tick(const ControlInput& frame) {
             static_cast<uint8_t>(recovery.phase()), observed.imu.vertical_accel_g,
             recovery.phase_elapsed_s(), recovery.upright_elapsed_s(),
             {reference.left, reference.right},
-            {observed.leg.left.angle, observed.leg.right.angle}};
+            {observed.leg.left.angle, observed.leg.right.angle},
+            recovery.turnover_direction()};
     }
     if (impl_->chassis_controller.state() == chassis::ChassisControlState::kJump) {
         result.observation.jump_phase =
             static_cast<std::uint8_t>(impl_->chassis_controller.jump_phase());
     }
+    std::uint8_t rec_mode = 0U;
+    const auto st = impl_->chassis_controller.state();
+    const bool has_rel_yaw = observed.gimbal_available && observed.gimbal_yaw_valid &&
+                             std::isfinite(observed.gimbal_yaw_rad);
+    const double rel_yaw = has_rel_yaw
+                               ? std::remainder(
+                                     impl_->config.gimbal_follow_yaw_sign *
+                                         (observed.gimbal_yaw_rad -
+                                          impl_->config.gimbal_follow_yaw_zero_rad),
+                                     chassis::chassis_config::kTwoPi)
+                               : 0.0;
+    const double abs_yaw = std::abs(rel_yaw);
+    const auto preferred_fallen_rec_mode = [&]() -> std::uint8_t {
+        if (has_rel_yaw &&
+            (abs_yaw > 120.0 * chassis::chassis_config::kDegToRad ||
+             (abs_yaw >= 60.0 * chassis::chassis_config::kDegToRad &&
+              observed.pitch < 0.0))) {
+            return 3U;
+        }
+        return 1U;
+    };
+    if (st == chassis::ChassisControlState::kTiltFault) {
+        rec_mode = preferred_fallen_rec_mode();
+    } else if (st == chassis::ChassisControlState::kDmArming ||
+               st == chassis::ChassisControlState::kWaitingFeedback) {
+        // 倒地状态上电使能等待期立即收拢枪管并提前柔顺回正云台，避免等腿发力前枪管受压。
+        const double upright_proj =
+            observed.imu_fresh ? std::cos(observed.pitch) * std::cos(observed.roll) : 1.0;
+        if (std::isfinite(upright_proj) && upright_proj < 0.68) {
+            rec_mode = preferred_fallen_rec_mode();
+        }
+    } else if (st == chassis::ChassisControlState::kRecovery) {
+        const auto phase = impl_->chassis_controller.recovery_controller().phase();
+        if (phase == chassis::RecoveryPhase::kInit) {
+            rec_mode = preferred_fallen_rec_mode();
+        } else if (phase == chassis::RecoveryPhase::kTurnOver) {
+            rec_mode =
+                (impl_->chassis_controller.recovery_controller().turnover_direction() > 0)
+                    ? 3U
+                    : 1U;
+        } else if (phase == chassis::RecoveryPhase::kYawFront ||
+                   phase == chassis::RecoveryPhase::kSwing ||
+                   phase == chassis::RecoveryPhase::kDrawBack) {
+            rec_mode = 2U;
+        }
+    }
+    if (rec_mode == 1U || rec_mode == 3U) {
+        // 1) 车体俯仰超过 ±18°（接近测速模块 SM01 满收拢时的 23.86° 触地临界角）时，
+        // 强制令枪管指向抬起的一端（车头下倾 pitch<-18° -> 180°；车尾下倾 pitch>+18° -> 0°），
+        // 始终由云台后框承力，杜绝 SM01 压地。
+        if (observed.imu_fresh) {
+            if (rec_mode == 1U &&
+                observed.pitch < -18.0 * chassis::chassis_config::kDegToRad) {
+                rec_mode = 3U;
+            } else if (rec_mode == 3U &&
+                       observed.pitch > 18.0 * chassis::chassis_config::kDegToRad) {
+                rec_mode = 1U;
+            }
+        }
+        // 2) 双腿已处于云台侧上方干涉区(|leg_angle| > 100°)时禁止令云台横穿 90° 掉头，防止头撞腿。
+        const double max_leg_abs = std::max(
+            std::abs(std::remainder(observed.leg.left.angle, chassis::chassis_config::kTwoPi)),
+            std::abs(std::remainder(observed.leg.right.angle, chassis::chassis_config::kTwoPi)));
+        if (has_rel_yaw && max_leg_abs > 100.0 * chassis::chassis_config::kDegToRad) {
+            if (rec_mode == 3U && abs_yaw < 60.0 * chassis::chassis_config::kDegToRad) {
+                rec_mode = 1U;
+            } else if (rec_mode == 1U && abs_yaw > 120.0 * chassis::chassis_config::kDegToRad) {
+                rec_mode = 3U;
+            }
+        }
+    }
+    result.observation.gimbal_recovery_mode = rec_mode;
     return result;
 }
 }  // namespace dust_control::control

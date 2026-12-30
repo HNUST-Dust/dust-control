@@ -308,9 +308,9 @@ class GimbalLqiController {
              mode == GimbalRecoveryAlignMode::kSoftAlignLowRear);
         const double yaw_target_offset =
             (mode == GimbalRecoveryAlignMode::kSoftAlignLowRear) ? M_PI : 0.0;
-        const double yaw_kp = low_torque ? 3.5 : 6.0;
-        const double yaw_kd = low_torque ? 0.25 : 0.35;
-        const double yaw_lim = low_torque ? 1.2 : 2.2;
+        const double yaw_kp = low_torque ? 6.0 : 6.0;
+        const double yaw_kd = low_torque ? 0.30 : 0.35;
+        const double yaw_lim = low_torque ? 2.8 : 2.2;
         const double sign_y = (yaw_sign < 0.0) ? -1.0 : 1.0;
 
         if (yaw_motor.fresh && yaw_motor.feedback.valid) {
@@ -345,8 +345,12 @@ class GimbalLqiController {
                 const double vel_p = sign_p * pitch_motor.feedback.velocity_rad_s;
                 double tau_p = 0.0;
                 if (low_torque) {
-                    // 翻倒时重力方向可能反向，仅给轻阻尼缓冲，绝不顶地面。
-                    tau_p = std::clamp(-0.25 * vel_p, -0.8, 0.8);
+                    // 翻倒/翻身期：将枪管向底盘方向可靠压过 13.05° 过中死点并轻顶机械限位
+                    // （实机 IMU 抬头为正，目标 -0.45 rad ≈ -25.8°，略超 -23.9° 限位），
+                    // 使云台后框承力时产生自锁正向力矩，保持测速模块 SM01 离地 +67 mm 余量。
+                    constexpr double kLowTorquePitchTuckRad = -0.45;
+                    const double err_p = pos_p - kLowTorquePitchTuckRad;
+                    tau_p = std::clamp(-(14.0 * err_p + 0.40 * vel_p), -4.5, 4.5);
                 } else {
                     const double tau_g =
                         config_.pitch_gravity_cos_nm * std::cos(pos_p) +
