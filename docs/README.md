@@ -5,6 +5,8 @@
 - [装配与线程配置](DUST_CONTROL_CONFIGURATION.md)
 - [DTG1 PDO schema与布局](ETHERCAT_PDO_CONFIGURATION.md)
 - [DTG1运行与故障契约](ETHERCAT_RUNTIME.md)
+- [遥控器键位表](REMOTE_KEYMAP.md)
+- [视觉共享内存协议](protocols/VISION_SHM.md)
 - [设备输入](protocols/UART.md)
 - [ROS2与Foxglove](ROS2.md)
 - [构建与回归](TESTING.md)

@@ -105,6 +105,10 @@ bool Hi91SerialReader::ParseFrame(const uint8_t* frame, size_t length,
     parsed.roll_deg = ReadFloatLe(frame + 54U);
     parsed.pitch_deg = ReadFloatLe(frame + 58U);
     parsed.yaw_deg = ReadFloatLe(frame + 62U);
+    for (size_t i = 0U; i < 4U; ++i) {
+        parsed.quat_wxyz[i] = ReadFloatLe(frame + 66U + 4U * i);
+    }
+    parsed.quat_valid = true;
     out = parsed;
     if (device_time_ms != nullptr) {
         *device_time_ms = ReadUint32Le(frame + 14U);

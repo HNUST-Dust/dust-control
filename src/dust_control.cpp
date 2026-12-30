@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "dust_control.hpp"
 
+#include "gimbal/vision_shm_port.hpp"
+
 #include <algorithm>
 #include <filesystem>
 #include <iostream>
@@ -337,6 +339,18 @@ void DustControl::CreateGimbal() {
                     chassis_config_.gimbal_follow_yaw_zero_rad,
                     chassis_config_.gimbal_follow_yaw_sign};
         };
+    if (!config_.execution.simulate && !config_.gimbal.vision_shm_name.empty()) {
+        try {
+            devices.vision_port = std::make_shared<gimbal::ShmVisionPort>(
+                config_.gimbal.vision_shm_name);
+            std::cout << "Gimbal vision shared memory ready: "
+                      << config_.gimbal.vision_shm_name << std::endl;
+        } catch (const std::exception& exception) {
+            std::cerr << "Warning: gimbal vision shared memory unavailable ("
+                      << exception.what()
+                      << "); vision auto-aim will remain disabled" << std::endl;
+        }
+    }
     gimbal_ = std::make_unique<gimbal::GimbalRuntime>(options,
                                                       std::move(devices));
 }

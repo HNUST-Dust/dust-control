@@ -91,7 +91,7 @@ int main() {
         onboard.Consume(accel, gyro, float(sequence), sequence, sequence);
         std::array<uint8_t, 25> sbus{};
         sbus[0] = 15;
-        sbus[7] = sequence % 2 ? 0x40 : 0;
+        sbus[9] = sequence % 2 ? 0x02 : 0;
         remote.Consume(sbus, sequence);
         if (sequence % 100 == 0) {
             motor.Reset();

@@ -37,6 +37,27 @@ bool Hi91Imu::Consume(const Hi91Measurement& measurement, uint64_t sample_us) {
     sample.yaw_rate_rad_s = measurement.gyro_dps[2] * radians;
     std::copy_n(measurement.accel_g, 3, sample.accel_g);
     sample.vertical_accel_g = measurement.accel_g[2];
+    if (measurement.quat_valid) {
+        double norm_sq = 0.0;
+        bool finite = true;
+        for (unsigned i = 0; i < 4; ++i) {
+            if (!std::isfinite(measurement.quat_wxyz[i])) {
+                finite = false;
+                break;
+            }
+            const double component =
+                static_cast<double>(measurement.quat_wxyz[i]);
+            norm_sq += component * component;
+        }
+        if (finite && norm_sq > 1e-12) {
+            const double inv_norm = 1.0 / std::sqrt(norm_sq);
+            for (unsigned i = 0; i < 4; ++i) {
+                sample.quat_wxyz[i] = static_cast<float>(
+                    static_cast<double>(measurement.quat_wxyz[i]) * inv_norm);
+            }
+            sample.quat_valid = true;
+        }
+    }
     published_.Publish(sample);
     return true;
 }

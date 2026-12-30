@@ -9,6 +9,8 @@ struct Hi91Measurement {
     float accel_g[3] = {};
     float gyro_dps[3] = {};
     float roll_deg = 0, pitch_deg = 0, yaw_deg = 0;
+    float quat_wxyz[4] = {1.0F, 0.0F, 0.0F, 0.0F};
+    bool quat_valid = false;
 };
 // HI91 发布的控制用物理量样本，时间戳使用主机单调时钟。
 struct ImuSample {
@@ -23,6 +25,8 @@ struct ImuSample {
     float yaw_rate_rad_s = 0.0F;
     float accel_g[3] = {};
     float vertical_accel_g = 0.0F;
+    float quat_wxyz[4] = {1.0F, 0.0F, 0.0F, 0.0F};
+    bool quat_valid = false;
 };
 
 }  // namespace dust_control::devices

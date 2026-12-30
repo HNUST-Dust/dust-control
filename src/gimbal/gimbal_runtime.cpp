@@ -11,6 +11,7 @@
 #include "concurrency/realtime_loop.hpp"
 #include "hardware/motors/dji_protocol.h"
 #include "hardware/motors/dm_protocol.h"
+#include "vision_shm_port.hpp"
 
 namespace dust_control::gimbal {
 namespace {
@@ -224,8 +225,9 @@ void GimbalRuntime::StepOnce(uint64_t now_ns) {
     if (devices_.onboard_imu) {
         next.onboard_imu = devices_.onboard_imu->Read();
     }
-    if (devices_.remote) {
-        next.remote = devices_.remote->Read();
+    if (devices_.read_remote || devices_.remote) {
+        next.remote = devices_.read_remote ? devices_.read_remote()
+                                           : devices_.remote->Read();
         if (next.remote.remote.sequence != 0U &&
             next.remote.remote.sequence != last_remote_sequence_) {
             last_remote_sequence_ = next.remote.remote.sequence;
@@ -234,6 +236,41 @@ void GimbalRuntime::StepOnce(uint64_t now_ns) {
         next.remote_fresh =
             last_remote_sequence_ != 0U && now_us >= last_remote_update_us_ &&
             (now_us - last_remote_update_us_) <= options_.remote_freshness_us;
+    }
+
+    bool vision_command_is_new = false;
+    if (devices_.vision_port) {
+        if (next.gimbal_imu_fresh && next.gimbal_imu.valid) {
+            VisionFeedbackState fb{};
+            fb.q_wxyz = Hi91ImuToVisionQuaternionWxyz(next.gimbal_imu);
+            fb.yaw_vel_rad_s = next.gimbal_imu.yaw_rate_rad_s;
+            fb.pitch_vel_rad_s = next.gimbal_imu.pitch_rate_rad_s;
+            fb.bullet_speed_mps = options_.vision_default_bullet_speed_mps;
+            fb.enemy_color = options_.vision_enemy_color;
+            devices_.vision_port->PublishFeedback(fb);
+        }
+        VisionAimCommand sampled{};
+        if (devices_.vision_port->ReadCommand(sampled) &&
+            sampled.sequence != 0U &&
+            sampled.sequence != last_vision_sequence_) {
+            last_vision_sequence_ = sampled.sequence;
+            last_vision_update_ns_ = now_ns;
+            latest_vision_command_ = sampled;
+            vision_command_is_new = true;
+        }
+        next.vision_command_fresh =
+            last_vision_sequence_ != 0U && now_ns >= last_vision_update_ns_ &&
+            (now_ns - last_vision_update_ns_) <=
+                options_.vision_command_timeout_ns;
+        if (next.vision_command_fresh) {
+            next.vision_command_mode =
+                static_cast<uint8_t>(latest_vision_command_.mode);
+            next.vision_command_sequence = latest_vision_command_.sequence;
+            next.vision_delta_yaw_rad =
+                static_cast<double>(latest_vision_command_.delta_yaw_rad);
+            next.vision_delta_pitch_rad =
+                static_cast<double>(latest_vision_command_.delta_pitch_rad);
+        }
     }
 
     if (devices_.can_port) {
@@ -252,6 +289,7 @@ void GimbalRuntime::StepOnce(uint64_t now_ns) {
         if (options_.enable_output && startup_ok && have_fresh_cmd) {
             friction_feeder_.Reset();
             gimbal_lqi_.Reset();
+            vision_target_initialized_ = false;
             const auto pitch_bytes =
                 EncodeDmAxis(active_cmd.pitch, options_.pitch_range);
             const auto yaw_bytes =
@@ -282,11 +320,37 @@ void GimbalRuntime::StepOnce(uint64_t now_ns) {
             const bool in_soft_recovery =
                 recovery_dir.mode != GimbalRecoveryAlignMode::kNormal;
 
+            const bool gimbal_enabled =
+                next.remote_fresh &&
+                (next.remote.remote.robot_enable ||
+                 next.remote.remote.gimbal_enable);
+            const bool fire_authorized =
+                !in_soft_recovery && gimbal_enabled &&
+                (next.remote.remote.auth_shoot ||
+                 next.remote.remote.pc_shoot_control);
+            const bool vision_aim_requested =
+                !in_soft_recovery && gimbal_enabled &&
+                next.remote.remote.auto_aim && next.gimbal_imu_fresh &&
+                next.gimbal_imu.valid && next.vision_command_fresh &&
+                latest_vision_command_.mode != VisionCommandMode::kRelease;
+            // NUC 自瞄程序在线（vision_command_fresh==true）时听自瞄火控信号（mode==2）；
+            // NUC 自瞄程序未启动或超时断流时，允许发弹开启则直接发弹（摩擦轮须已开启）。
+            const bool vision_fire_allowed =
+                fire_authorized &&
+                (next.vision_command_fresh
+                     ? (vision_aim_requested &&
+                        latest_vision_command_.mode ==
+                            VisionCommandMode::kAimAndFire)
+                     : true);
+            next.vision_aim_active = vision_aim_requested;
+            next.vision_fire_allowed = vision_fire_allowed;
+
             FrictionFeederOutput ff{};
             if (options_.enable_remote_friction_feeder && !in_soft_recovery) {
                 ff = friction_feeder_.Update(
                     next.remote_fresh, next.remote.remote, next.friction_left,
-                    next.friction_right, next.feeder, dt_s);
+                    next.friction_right, next.feeder, dt_s,
+                    vision_fire_allowed);
             } else {
                 friction_feeder_.Reset();
             }
@@ -294,17 +358,52 @@ void GimbalRuntime::StepOnce(uint64_t now_ns) {
             GimbalLqiOutput lqi{};
             if (options_.enable_remote_gimbal_lqi) {
                 if (in_soft_recovery) {
+                    vision_target_initialized_ = false;
                     lqi = gimbal_lqi_.UpdateSoftRecoveryAlign(
                         next.remote_fresh, next.remote.remote,
                         recovery_dir.mode, recovery_dir.yaw_zero_rad,
                         recovery_dir.yaw_sign, next.pitch, next.yaw);
+                } else if (vision_aim_requested) {
+                    if (!vision_target_initialized_ || vision_command_is_new) {
+                        constexpr double kDegToRad = 0.01745329251994329577;
+                        const double imu_yaw_rad =
+                            GimbalLqiController::WrapAngleRad(
+                                static_cast<double>(next.gimbal_imu.yaw_deg) *
+                                kDegToRad);
+                        const double imu_pitch_rad =
+                            static_cast<double>(next.gimbal_imu.pitch_deg) *
+                            kDegToRad;
+                        vision_target_yaw_rad_ =
+                            GimbalLqiController::WrapAngleRad(
+                                imu_yaw_rad +
+                                static_cast<double>(
+                                    latest_vision_command_.delta_yaw_rad));
+                        vision_target_pitch_rad_ = std::clamp(
+                            imu_pitch_rad +
+                                static_cast<double>(
+                                    latest_vision_command_.delta_pitch_rad),
+                            gimbal_lqi_.config().pitch_min_rad,
+                            gimbal_lqi_.config().pitch_max_rad);
+                        vision_target_initialized_ = true;
+                    }
+                    lqi = gimbal_lqi_.UpdateTarget(
+                        true, next.gimbal_imu_fresh, next.gimbal_imu,
+                        next.pitch, next.yaw, vision_target_yaw_rad_,
+                        vision_target_pitch_rad_,
+                        static_cast<double>(
+                            latest_vision_command_.yaw_vel_rad_s),
+                        static_cast<double>(
+                            latest_vision_command_.pitch_vel_rad_s),
+                        dt_s);
                 } else {
+                    vision_target_initialized_ = false;
                     lqi = gimbal_lqi_.UpdateFromRemote(
                         next.remote_fresh, next.remote.remote,
                         next.gimbal_imu_fresh, next.gimbal_imu, next.pitch,
                         next.yaw, dt_s);
                 }
             } else {
+                vision_target_initialized_ = false;
                 gimbal_lqi_.Reset();
             }
 
@@ -343,6 +442,7 @@ void GimbalRuntime::StepOnce(uint64_t now_ns) {
         } else {
             friction_feeder_.Reset();
             gimbal_lqi_.Reset();
+            vision_target_initialized_ = false;
             devices_.can_port->ClearCommands();
             next.output_active = false;
         }
@@ -360,7 +460,8 @@ void GimbalRuntime::Run() {
         }
         std::unique_lock lock(mutex_);
         if (!devices_.can_port && !devices_.gimbal_imu &&
-            !devices_.onboard_imu && !devices_.remote) {
+            !devices_.onboard_imu && !devices_.remote &&
+            !devices_.read_remote && !devices_.vision_port) {
             changed_.wait(lock, [this] { return stop_; });
         } else {
             auto next_wake = std::chrono::steady_clock::now();

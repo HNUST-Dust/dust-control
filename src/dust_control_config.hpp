@@ -12,6 +12,7 @@ struct ModuleConfig {
     std::string imu_adapter;
     std::string imu_device;
     uint32_t imu_baud = 921600U;
+    std::string vision_shm_name;
     concurrency::ThreadOptions thread;
 };
 struct ExecutionConfig {
@@ -22,9 +23,9 @@ struct DustControlConfig {
     std::string motors_file = "motors_params.yaml";
     ethercat::PdoConfig pdo;
     concurrency::ThreadOptions ethercat_thread{true, 3, 80};
-    ModuleConfig chassis{true, "base", "base", "base", "", 921600U, {true, 3, 80}};
+    ModuleConfig chassis{true, "base", "base", "base", "", 921600U, "", {true, 3, 80}};
     ModuleConfig gimbal;
-    ModuleConfig ui{true, "base", "", "", "", 921600U, {}};
+    ModuleConfig ui{true, "base", "", "", "", 921600U, "", {}};
 };
 DustControlConfig LoadDustControlConfig(const std::string& file);
 void ValidateDustControlConfig(const DustControlConfig& config);

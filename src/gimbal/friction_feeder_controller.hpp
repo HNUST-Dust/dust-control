@@ -103,18 +103,23 @@ class FrictionFeederController {
                                 const input::RemoteInputState& remote,
                                 const GimbalMotorState& friction_left,
                                 const GimbalMotorState& friction_right,
-                                const GimbalMotorState& feeder, double dt_s) {
+                                const GimbalMotorState& feeder, double dt_s,
+                                bool external_fire_request = false) {
         FrictionFeederOutput out{};
-        if (!remote_fresh || !remote.robot_enable ||
+        const bool gimbal_enabled = remote.robot_enable || remote.gimbal_enable;
+        if (!remote_fresh || !gimbal_enabled ||
             !(dt_s > 0.0 && std::isfinite(dt_s))) {
             Reset();
             return out;
         }
 
         const bool want_friction = remote.friction_wheel;
-        const int feeder_dir = remote.plucker > 0.5F    ? 1
-                               : remote.plucker < -0.5F ? -1
-                                                        : 0;
+        int feeder_dir = remote.plucker > 0.5F    ? 1
+                         : remote.plucker < -0.5F ? -1
+                                                  : 0;
+        if (feeder_dir == 0 && external_fire_request && want_friction) {
+            feeder_dir = 1;
+        }
         bool braking = false;
 
         if (want_friction) {

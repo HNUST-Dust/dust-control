@@ -94,6 +94,9 @@ with tempfile.TemporaryDirectory() as temporary:
     run(valid_linear_spring, valid=True)
     run(lambda d: d['dust_control.yaml']['execution'].update(simulate=True, enable_output=True))
     run(lambda d: d['dust_control.yaml']['execution'].update(simulate=True, realtime=False), valid=True)
+    run(lambda d: d['dust_control.yaml']['modules']['gimbal'].__setitem__('vision_shm_name', 'missing_slash'))
+    run(lambda d: d['dust_control.yaml']['modules']['gimbal'].__setitem__('vision_shm_name', '/nested/slash'))
+    run(lambda d: d['dust_control.yaml']['modules']['gimbal'].__setitem__('vision_shm_name', None), valid=True)
 
     # Motion estimation is optional for existing deployments; new values fail
     # validation before bus access, including calibration and unknown keys.

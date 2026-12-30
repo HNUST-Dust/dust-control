@@ -7,6 +7,7 @@
 #include <set>
 #include <stdexcept>
 
+#include "gimbal/vision_shm_port.hpp"
 #include "yaml_validation.hpp"
 
 namespace dust_control::app {
@@ -43,18 +44,9 @@ ModuleConfig ReadModule(const YAML::Node& node, bool chassis = false) {
         config.thread = ReadThread(node["thread"]);
         return config;
     }
-    if (node["imu_device"] && node["imu_baud"]) {
-        yaml_validation::ValidateKeys(
-            node, {"enabled", "adapter", "thread", "imu_device", "imu_baud"});
-    } else if (node["imu_device"]) {
-        yaml_validation::ValidateKeys(
-            node, {"enabled", "adapter", "thread", "imu_device"});
-    } else if (node["imu_baud"]) {
-        yaml_validation::ValidateKeys(
-            node, {"enabled", "adapter", "thread", "imu_baud"});
-    } else {
-        yaml_validation::ValidateKeys(node, {"enabled", "adapter", "thread"});
-    }
+    yaml_validation::ValidateKeys(
+        node, {"enabled", "adapter", "thread"},
+        {"imu_device", "imu_baud", "vision_shm_name"});
     config.enabled = node["enabled"].as<bool>();
     config.adapter = OptionalAdapterName(node["adapter"]);
     if (node["imu_device"] && !node["imu_device"].IsNull()) {
@@ -63,6 +55,9 @@ ModuleConfig ReadModule(const YAML::Node& node, bool chassis = false) {
     if (node["imu_baud"] && !node["imu_baud"].IsNull()) {
         config.imu_baud = static_cast<uint32_t>(
             yaml_validation::ParseUnsignedInteger(node["imu_baud"], 4000000));
+    }
+    if (node["vision_shm_name"] && !node["vision_shm_name"].IsNull()) {
+        config.vision_shm_name = node["vision_shm_name"].as<std::string>();
     }
     config.thread = ReadThread(node["thread"]);
     return config;
@@ -117,6 +112,11 @@ void ValidateDustControlConfig(const DustControlConfig& config) {
     }
     if (config.chassis.enabled && config.motors_file.empty()) {
         throw std::invalid_argument("Chassis requires a motors file");
+    }
+    if (!config.gimbal.vision_shm_name.empty() &&
+        !gimbal::IsValidVisionShmName(config.gimbal.vision_shm_name)) {
+        throw std::invalid_argument("Invalid gimbal vision_shm_name: " +
+                                    config.gimbal.vision_shm_name);
     }
 }
 DustControlConfig LoadDustControlConfig(const std::string& file) {

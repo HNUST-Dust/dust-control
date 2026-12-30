@@ -11,7 +11,15 @@
 #include <vector>
 
 #include "concurrency/realtime_loop.hpp"
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <cstring>
+#include <limits>
+
 #include "gimbal/gimbal_runtime.hpp"
+#include "gimbal/vision_shm_port.hpp"
 #include "hardware/imu/hi91_serial_reader.hpp"
 #include "hardware/ethercat/device_pdo.hpp"
 #include "hardware/ethercat/session.hpp"
@@ -235,7 +243,7 @@ void TestGimbalInterfaces() {
     opts.enable_output = false;
     opts.startup_ready = &startup_ready;
     gimbal::GimbalDevices devs{port, &dta1.onboard_imu(),
-                               &dta1.wfly_sbus_decoder(), nullptr, {}};
+                               &dta1.wfly_sbus_decoder(), nullptr, {}, nullptr, {}};
     gimbal::GimbalRuntime readonly_rt(opts, devs);
 
     gimbal::GimbalCommand cmd{};
@@ -359,10 +367,10 @@ void TestRemoteFrictionFeederControl() {
 
     uint32_t sbus_seq = 0;
     uint8_t can_seq = 0;
-    auto push_state = [&](uint64_t ts_ns, uint16_t ch0, uint16_t ch3,
-                          uint16_t ch4, uint16_t ch5, int16_t fl_rpm,
-                          int16_t fr_rpm, int16_t feed_rpm,
-                          bool failsafe = false) {
+    auto push_state = [&](uint64_t ts_ns, uint16_t ch0, uint16_t ch1,
+                          uint16_t ch2, uint16_t ch3, uint16_t ch4,
+                          uint16_t ch5, int16_t fl_rpm, int16_t fr_rpm,
+                          int16_t feed_rpm, bool failsafe = false) {
         std::array<uint8_t, 190> in1{};
         dw::Record rec{};
         ++can_seq;
@@ -373,7 +381,7 @@ void TestRemoteFrictionFeederControl() {
                               rec, 3));
         std::copy(rec.begin(), rec.end(), in1.begin() + 10);
         const auto sbus =
-            PackSbusFrame(ch0, 1500, 1500, ch3, ch4, ch5, failsafe);
+            PackSbusFrame(ch0, ch1, ch2, ch3, ch4, ch5, failsafe);
         ds::Page sbus_page{};
         assert(ds::Encode(ds::Kind::Sbus, ++sbus_seq, uint32_t(ts_ns / 1000),
                           false, sbus.data(), sbus.size(), sbus_page));
@@ -394,31 +402,34 @@ void TestRemoteFrictionFeederControl() {
     opts.enable_output = true;
     opts.startup_ready = &startup_ready;
     gimbal::GimbalDevices devs{port, &dta1.onboard_imu(),
-                               &dta1.wfly_sbus_decoder(), nullptr, {}};
+                               &dta1.wfly_sbus_decoder(), nullptr, {}, nullptr, {}};
     gimbal::GimbalRuntime rt(opts, devs);
 
-    // 1. In (1,1), chassis sticks are shielded to zero; |msg[3]| < 0.5 keeps friction off.
-    push_state(t0 + 1'000'000, 1024, 1200, 1024, 1024, 0, 0, 0);
+    // 1. (ch5=1, ch4=2) -> code (ch5=0, ch4=1): chassis disabled, gimbal+shooter enabled.
+    // Right-X (ch0) < 0.5 keeps friction off; Left-X (ch3)=yaw, Left-Y (ch2)=pitch.
+    push_state(t0 + 1'000'000, 1200, 1024, 1450, 1450, 1024, 352, 0, 0, 0);
     rt.StepOnce(t0 + 1'000'000);
     auto st = rt.state();
-    assert(st.remote_fresh && st.remote.remote.robot_enable);
-    assert(st.remote.remote.chassis_x == 0.0F &&
-           st.remote.remote.chassis_rotate == 0.0F &&
-           st.remote.remote.leg_length_delta == 0.0F);
+    assert(st.remote_fresh && !st.remote.remote.robot_enable &&
+           st.remote.remote.gimbal_enable);
+    assert(st.remote.remote.yaw_angle > 0.5F &&
+           st.remote.remote.pitch_angle > 0.5F &&
+           st.remote.remote.chassis_x == 0.0F);
     assert(!st.remote.remote.friction_wheel && st.remote.remote.plucker == 0.0F);
     assert(!st.output_active && st.friction_left_command == 0 &&
            st.friction_right_command == 0 && st.feeder_command == 0);
 
-    // 2. |msg[3]| >= 0.5 (positive side: 1024 + 400 = 1424 -> +0.597) turns on friction wheels.
-    push_state(t0 + 2'000'000, 1024, 1424, 1024, 1024, 0, 0, 0);
+    // 2. |msg[0]| >= 0.5 (+side: 1424) turns on friction wheels while chassis stays disabled.
+    push_state(t0 + 2'000'000, 1424, 1024, 1024, 1024, 1024, 352, 0, 0, 0);
     rt.StepOnce(t0 + 2'000'000);
     st = rt.state();
+    assert(!st.remote.remote.robot_enable && st.remote.remote.gimbal_enable);
     assert(st.remote.remote.friction_wheel && st.output_active);
     assert(st.friction_left_command > 0 && st.friction_right_command < 0);
     assert(st.friction_left_command == -st.friction_right_command);
     assert(st.feeder_command == 0);
 
-    // Verify DM pitch/yaw remain in kDmDisable while friction wheels run.
+    // Verify DM pitch/yaw remain in kDmDisable while friction wheels run (no gimbal IMU).
     std::array<uint8_t, 90> out1{};
     std::array<uint8_t, 80> out2{};
     assert(dta1.Encode(out1, t0 + 2'000'000, nonce, w::kArm));
@@ -429,33 +440,34 @@ void TestRemoteFrictionFeederControl() {
     assert(dw::DecodeSlot(dw::Direction::Rx, out2.data() + 60, 10, 8, v) &&
            v.payload == profiles::kDmDisable);
 
-    // 3. |msg[3]| >= 0.5 (negative side: 1024 - 400 = 624 -> -0.597) also enables same direction.
-    const auto fric_tgt = static_cast<int16_t>(std::lround(gimbal::FrictionFeederConfig{}.friction_target_rpm));
-    push_state(t0 + 3'000'000, 1024, 624, 1024, 1024, static_cast<int16_t>(fric_tgt - 200), static_cast<int16_t>(-fric_tgt), 0);
+    // 3. |msg[0]| >= 0.5 (-side: 624) also enables friction in same direction + cross-coupled sync.
+    const auto fric_tgt = static_cast<int16_t>(
+        std::lround(gimbal::FrictionFeederConfig{}.friction_target_rpm));
+    push_state(t0 + 3'000'000, 624, 1024, 1024, 1024, 1024, 352,
+               static_cast<int16_t>(fric_tgt - 200),
+               static_cast<int16_t>(-fric_tgt), 0);
     rt.StepOnce(t0 + 3'000'000);
     st = rt.state();
-    // Cross-coupled sync: Left (4800) trails Right (5000), so Right gets braking sync assist (> 0)
-    // while Left gets strong positive boost (> 4000).
     assert(st.remote.remote.friction_wheel && st.friction_left_command > 4000 &&
            st.friction_right_command > 0);
 
-    // 4. Release msg[3], push msg[0] > +0.5 -> feeder runs independently in +feeder_sign direction.
-    push_state(t0 + 4'000'000, 1450, 1024, 1024, 1024, 0, 0, 0);
+    // 4. Release msg[0], push msg[1] > +0.5 -> feeder runs forward independently.
+    push_state(t0 + 4'000'000, 1024, 1450, 1024, 1024, 1024, 352, 0, 0, 0);
     rt.StepOnce(t0 + 4'000'000);
     st = rt.state();
     assert(!st.remote.remote.friction_wheel && st.remote.remote.plucker == 1.0F);
     assert(st.output_active && st.friction_left_command == 0 &&
            st.friction_right_command == 0 && st.feeder_command > 0);
 
-    // 5. Push msg[0] < -0.5 -> feeder runs in opposite direction.
-    push_state(t0 + 5'000'000, 600, 1024, 1024, 1024, 0, 0, 0);
+    // 5. Push msg[1] < -0.5 -> feeder runs in reverse.
+    push_state(t0 + 5'000'000, 1024, 600, 1024, 1024, 1024, 352, 0, 0, 0);
     rt.StepOnce(t0 + 5'000'000);
     st = rt.state();
     assert(st.remote.remote.plucker == -1.0F && st.output_active &&
            st.feeder_command < 0);
 
-    // 6. Active zero-speed braking when sticks center while robot_enable=true.
-    push_state(t0 + 6'000'000, 1024, 1024, 1024, 1024, 3000, -3000, 4800);
+    // 6. Active zero-speed braking when sticks center while gimbal_enable=true.
+    push_state(t0 + 6'000'000, 1024, 1024, 1024, 1024, 1024, 352, 3000, -3000, 4800);
     rt.StepOnce(t0 + 6'000'000);
     st = rt.state();
     assert(st.output_active);
@@ -463,43 +475,83 @@ void TestRemoteFrictionFeederControl() {
            st.friction_right_command == 6000 && st.feeder_command == -5000);
 
     // Once speed enters stop deadband (<= 25 RPM), braking releases to 0 current.
-    push_state(t0 + 7'000'000, 1024, 1024, 1024, 1024, 15, -15, 10);
+    push_state(t0 + 7'000'000, 1024, 1024, 1024, 1024, 1024, 352, 15, -15, 10);
     rt.StepOnce(t0 + 7'000'000);
     st = rt.state();
     assert(!st.output_active && st.friction_left_command == 0 &&
            st.friction_right_command == 0 && st.feeder_command == 0);
 
-    // 7. Disable pose (0,0) immediately cuts output to 0 even at high speed.
-    push_state(t0 + 8'000'000, 1024, 1024, 352, 352, 3000, -3000, 4800);
+    // 7. Disable pose (ch5=1, ch4=1) -> (0,0) immediately cuts output to 0 even at high speed.
+    push_state(t0 + 8'000'000, 1450, 1450, 1450, 1450, 352, 352, 3000, -3000, 4800);
     rt.StepOnce(t0 + 8'000'000);
     st = rt.state();
-    assert(!st.remote.remote.robot_enable && !st.output_active &&
+    assert(st.remote.disable_pose && !st.remote.remote.robot_enable &&
+           !st.remote.remote.gimbal_enable && !st.output_active &&
            st.friction_left_command == 0 && st.friction_right_command == 0 &&
            st.feeder_command == 0);
 
-    // 8. Switch out of (1,1) to (1,0) -> friction & feeder off when stopped, leg_length works.
-    push_state(t0 + 9'000'000, 1500, 1500, 1024, 352, 0, 0, 0);
+    // 8. (ch5=1, ch4=3) -> (0,2): chassis disabled, gimbal auto_aim + friction + auth_shoot.
+    // Without vision running, friction + auth_shoot fires directly!
+    push_state(t0 + 9'000'000, 1450, 1450, 1024, 1024, 1696, 352, 7000, -7000, 0);
     rt.StepOnce(t0 + 9'000'000);
     st = rt.state();
-    assert(!st.remote.remote.friction_wheel && st.remote.remote.plucker == 0.0F);
-    assert(st.remote.remote.leg_length_delta > 0.5F);
-    assert(!st.output_active && st.friction_left_command == 0 &&
-           st.friction_right_command == 0 && st.feeder_command == 0);
+    assert(!st.remote.remote.robot_enable && st.remote.remote.gimbal_enable &&
+           st.remote.remote.auto_aim && st.remote.remote.friction_wheel &&
+           st.remote.remote.auth_shoot);
+    assert(st.vision_fire_allowed && st.feeder_command > 0);
 
-    // 9. Switch to (0,1) -> simultaneous gimbal + chassis-follow-gimbal (ch3 rotate shielded).
-    push_state(t0 + 10'000'000, 1450, 1450, 352, 1024, 0, 0, 0);
+    // 9. (ch5=2, ch4=1) -> (1,0): yaw(left_x), chassis_x(left_y), fast_spin(right_x), pitch(right_y).
+    push_state(t0 + 10'000'000, 1024, 1450, 1450, 1450, 352, 1024, 0, 0, 0);
     rt.StepOnce(t0 + 10'000'000);
     st = rt.state();
-    assert(st.remote.remote.robot_enable && st.remote.remote.follow_gimbal);
-    assert(st.remote.remote.yaw_angle > 0.5F && st.remote.remote.chassis_rotate == 0.0F);
-    assert(!st.remote.remote.jump);
-
-    // 10. Switch to (0,2) -> chassis-follow-gimbal + jump.
-    push_state(t0 + 11'000'000, 1024, 1024, 352, 1696, 0, 0, 0);
+    assert(st.remote.remote.robot_enable && st.remote.remote.gimbal_enable &&
+           st.remote.remote.follow_gimbal && !st.remote.remote.fast_spin);
+    assert(st.remote.remote.yaw_angle > 0.5F && st.remote.remote.chassis_x > 0.5F &&
+           st.remote.remote.pitch_angle > 0.5F);
+    push_state(t0 + 11'000'000, 1450, 1450, 1450, 1450, 352, 1024, 0, 0, 0);
     rt.StepOnce(t0 + 11'000'000);
     st = rt.state();
+    assert(st.remote.remote.fast_spin && !st.remote.remote.follow_gimbal);
+
+    // 10. (ch5=2, ch4=2) -> (1,1): yaw(left_x), chassis_x(left_y), leg_length(right_x), pitch(right_y).
+    push_state(t0 + 12'000'000, 1450, 1450, 1450, 1450, 1024, 1024, 0, 0, 0);
+    rt.StepOnce(t0 + 12'000'000);
+    st = rt.state();
     assert(st.remote.remote.robot_enable && st.remote.remote.follow_gimbal &&
-           st.remote.remote.jump);
+           st.remote.remote.leg_length_delta > 0.5F &&
+           st.remote.remote.pitch_angle > 0.5F);
+
+    // 11. (ch5=2, ch4=3) -> (1,2): yaw, chassis_x, leg_length(right_x), climb_stairs(right_y).
+    push_state(t0 + 13'000'000, 1450, 1450, 1450, 1450, 1696, 1024, 0, 0, 0);
+    rt.StepOnce(t0 + 13'000'000);
+    st = rt.state();
+    assert(st.remote.remote.robot_enable && st.remote.remote.follow_gimbal &&
+           st.remote.remote.leg_length_delta > 0.5F &&
+           st.remote.remote.climb_stairs);
+
+    // 12. (ch5=3, ch4=1) -> (2,0): yaw, chassis_x, fast_spin(right_x), supercap(right_y).
+    push_state(t0 + 14'000'000, 1450, 1450, 1450, 1450, 352, 1696, 0, 0, 0);
+    rt.StepOnce(t0 + 14'000'000);
+    st = rt.state();
+    assert(st.remote.remote.robot_enable && st.remote.remote.fast_spin &&
+           !st.remote.remote.follow_gimbal && st.remote.remote.supercap);
+
+    // 13. (ch5=3, ch4=2) -> (2,1): independent chassis_rotate(left_x), chassis_x(left_y),
+    // auto_aim=true, friction(right_x), auth_shoot(right_y).
+    push_state(t0 + 15'000'000, 1450, 1450, 1450, 1450, 1024, 1696, 7000, -7000, 0);
+    rt.StepOnce(t0 + 15'000'000);
+    st = rt.state();
+    assert(st.remote.remote.robot_enable && !st.remote.remote.follow_gimbal &&
+           st.remote.remote.chassis_rotate > 0.5F &&
+           st.remote.remote.chassis_x > 0.5F && st.remote.remote.auto_aim &&
+           st.remote.remote.friction_wheel && st.remote.remote.auth_shoot);
+
+    // 14. (ch5=3, ch4=3) -> (2,2): yaw, chassis_x, jump(right_x), pitch(right_y).
+    push_state(t0 + 16'000'000, 1450, 1450, 1450, 1450, 1696, 1696, 0, 0, 0);
+    rt.StepOnce(t0 + 16'000'000);
+    st = rt.state();
+    assert(st.remote.remote.robot_enable && st.remote.remote.follow_gimbal &&
+           st.remote.remote.jump && st.remote.remote.pitch_angle > 0.5F);
 
     // 11. Soft recovery align mode: low-torque ground protection and upright align.
     gimbal::GimbalLqiController soft_ctrl{};
@@ -760,6 +812,27 @@ void TestHi91SerialFrameParser() {
     assert(std::abs(m.pitch_deg - 12.188F) < 0.01F);
     assert(std::abs(m.yaw_deg - (-122.477F)) < 0.01F);
     assert(std::abs(m.accel_g[2] - 0.9489F) < 0.002F);
+    assert(m.quat_valid);
+    assert(std::abs(m.quat_wxyz[0] - (-0.48592F)) < 1e-4F);
+    assert(std::abs(m.quat_wxyz[1] - (-0.14982F)) < 1e-4F);
+    assert(std::abs(m.quat_wxyz[2] - 0.03809F) < 1e-4F);
+    assert(std::abs(m.quat_wxyz[3] - 0.86022F) < 1e-4F);
+
+    // Verify HI91 Z-X-Y quaternion converts cleanly to zyx_neg_x with identical yaw & pitch.
+    devices::Hi91Imu imu;
+    assert(imu.Consume(m, 1000U));
+    const auto sample = imu.Read();
+    assert(sample.valid && sample.quat_valid);
+    const auto q = gimbal::Hi91ImuToVisionQuaternionWxyz(sample);
+    const double w_q = q[0], x_q = q[1], y_q = q[2], z_q = q[3];
+    const double r00 = 1.0 - 2.0 * (y_q * y_q + z_q * z_q);
+    const double r10 = 2.0 * (x_q * y_q + w_q * z_q);
+    const double r20 = 2.0 * (x_q * z_q - w_q * y_q);
+    constexpr double kRadToDeg = 57.2957795130823208768;
+    const double yaw_zyx_deg = std::atan2(r10, r00) * kRadToDeg;
+    const double pitch_zyx_deg = std::asin(std::clamp(-r20, -1.0, 1.0)) * kRadToDeg;
+    assert(std::abs(yaw_zyx_deg - static_cast<double>(m.yaw_deg)) < 0.05);
+    assert(std::abs(pitch_zyx_deg - static_cast<double>(m.pitch_deg)) < 0.05);
 
     // Corrupt 1 byte -> CRC must reject.
     auto bad = vec;
@@ -912,11 +985,276 @@ void TestGimbalLqiController() {
 
 }  // namespace
 
+void TestVisionShmPortAndGimbalAutoAim() {
+    // 1. Validate POSIX shm owner/peer v3 binary contract & seqlock exchange.
+    const std::string shm_name =
+        "/dust_vision_test_" + std::to_string(static_cast<long>(getpid()));
+    assert(gimbal::IsValidVisionShmName(shm_name));
+    assert(!gimbal::IsValidVisionShmName("no_slash"));
+    assert(!gimbal::IsValidVisionShmName("/bad/nested"));
+
+    {
+        auto vision_port = std::make_shared<gimbal::ShmVisionPort>(shm_name);
+
+        // Open same region as a vision peer (matching Dust_infantry_vision/io/ethercat/mailbox.cpp).
+        const int peer_fd = shm_open(shm_name.c_str(), O_RDWR, 0600);
+        assert(peer_fd >= 0);
+        void* mapped = mmap(nullptr, sizeof(gimbal::vision_shm_wire::Region),
+                            PROT_READ | PROT_WRITE, MAP_SHARED, peer_fd, 0);
+        assert(mapped != MAP_FAILED);
+        auto* region =
+            static_cast<gimbal::vision_shm_wire::Region*>(mapped);
+        assert(region->version == gimbal::vision_shm_wire::kVersion);
+
+        auto peer_write_cmd = [&](const gimbal::vision_shm_wire::VisionCommand& c) {
+            auto& slot = region->vision_to_robot;
+            const uint32_t seq = __atomic_load_n(&slot.seq, __ATOMIC_RELAXED);
+            __atomic_store_n(&slot.seq, seq + 1U, __ATOMIC_SEQ_CST);
+            std::memcpy(&slot.data, &c, sizeof(c));
+            uint32_t next = seq + 2U;
+            if (next == 0U) {
+                next = 2U;
+            }
+            __atomic_store_n(&slot.seq, next, __ATOMIC_RELEASE);
+        };
+
+        // 2. Wire GimbalRuntime with real ShmVisionPort, HI91 IMU, and controllable remote snapshot.
+        ec::PdoConfig config;
+        config.cycle_time_us = 125;
+        config.adapters["adapter1"] = {0, 0, 3415, 0x44544131U,
+                                       ec::AdapterProtocol::kDta1};
+        config.adapters["adapter2"] = {0, 1, 3415, 0x44544132U,
+                                       ec::AdapterProtocol::kDta2};
+        const auto layout = ec::BuildPdoLayout(config);
+        host::EthercatSession dta1(layout.adapters.at("adapter1"));
+        host::EthercatSession dta2(layout.adapters.at("adapter2"));
+        dta1.transmitter().SealRegistration();
+        dta2.transmitter().SealRegistration();
+        const uint64_t t0 = dust_control::realtime::MonotonicTimeNs();
+        constexpr uint32_t nonce = 707;
+        ActivateSession(dta1, 190, t0, nonce);
+        ActivateSession(dta2, 170, t0, nonce);
+
+        uint8_t can_seq = 0;
+        auto push_motors = [&](uint64_t ts_ns) {
+            ++can_seq;
+            std::array<uint8_t, 190> in1{};
+            dw::Record rec{};
+            assert(dw::EncodeSlot(0, can_seq, MakeDjiFeedback(100, 7000, 0, 30),
+                                  rec, 3));
+            std::copy(rec.begin(), rec.end(), in1.begin());
+            assert(dw::EncodeSlot(1, can_seq, MakeDjiFeedback(200, -7000, 0, 30),
+                                  rec, 3));
+            std::copy(rec.begin(), rec.end(), in1.begin() + 10);
+            assert(dw::EncodeSlot(2, can_seq,
+                                  MakeDmFeedback(1, 32768, 2048, 2048, 35, 35),
+                                  rec, 3));
+            std::copy(rec.begin(), rec.end(), in1.begin() + 20);
+            assert(dta1.Receive(in1, ts_ns, nonce));
+
+            std::array<uint8_t, 170> in2{};
+            assert(dw::EncodeSlot(6, can_seq,
+                                  MakeDmFeedback(1, 32768, 2048, 2048, 35, 35),
+                                  rec, 8));
+            std::copy(rec.begin(), rec.end(), in2.begin() + 60);
+            assert(dw::EncodeSlot(7, can_seq, MakeDjiFeedback(300, 0, 0, 30),
+                                  rec, 8));
+            std::copy(rec.begin(), rec.end(), in2.begin() + 70);
+            assert(dta2.Receive(in2, ts_ns, nonce));
+        };
+
+        devices::Hi91Imu gimbal_imu;
+        auto push_imu = [&](uint64_t ts_ns, float yaw_deg, float pitch_deg,
+                            float yaw_dps, float pitch_dps) {
+            devices::Hi91Measurement m{};
+            m.yaw_deg = yaw_deg;
+            m.pitch_deg = pitch_deg;
+            m.gyro_dps[0] = pitch_dps;
+            m.gyro_dps[2] = yaw_dps;
+            assert(gimbal_imu.Consume(m, ts_ns / 1000ULL));
+        };
+
+        devices::RemoteSample current_remote{};
+        uint32_t remote_seq = 0;
+        auto set_remote = [&](bool enable, bool auto_aim, bool friction,
+                              bool auth_shoot) {
+            current_remote = {};
+            current_remote.remote.source = dust_control::input::kRemoteInputWfly;
+            current_remote.remote.robot_enable = enable;
+            current_remote.remote.run = enable;
+            current_remote.remote.auto_aim = auto_aim;
+            current_remote.remote.friction_wheel = friction;
+            current_remote.remote.auth_shoot = auth_shoot;
+            current_remote.remote.sequence = ++remote_seq;
+        };
+
+        gimbal::GimbalRecoveryDirective recovery_dir{};
+        auto can_port = std::make_shared<SessionGimbalPort>(dta1, dta2);
+        std::atomic<bool> startup_ready{true};
+        gimbal::GimbalRuntimeOptions opts{};
+        opts.enable_output = true;
+        opts.startup_ready = &startup_ready;
+        opts.vision_command_timeout_ns = 50'000'000ULL;
+        opts.vision_default_bullet_speed_mps = 23.5F;
+        opts.vision_enemy_color = 1U;
+
+        gimbal::GimbalDevices devs{};
+        devs.can_port = can_port;
+        devs.gimbal_imu = &gimbal_imu;
+        devs.vision_port = vision_port;
+        devs.read_recovery_directive = [&] { return recovery_dir; };
+        devs.read_remote = [&] { return current_remote; };
+        gimbal::GimbalRuntime rt(opts, devs);
+
+        // Step A: Publish feedback to shm even while auto_aim is false.
+        const uint64_t t1 = t0 + 1'000'000ULL;
+        push_motors(t1);
+        push_imu(t1, 10.0F, 5.0F, 20.0F, -10.0F);
+        set_remote(true, false, false, false);
+        rt.StepOnce(t1);
+        assert(__atomic_load_n(&region->robot_to_vision.seq, __ATOMIC_ACQUIRE) == 2U);
+        assert(std::abs(region->robot_to_vision.data.bullet_speed - 23.5F) < 1e-4F);
+        assert(region->robot_to_vision.data.enemy_color == 1U);
+        assert(!rt.state().vision_aim_active);
+
+        // Step B: Invalid NaN vision command is rejected safely.
+        gimbal::vision_shm_wire::VisionCommand bad_cmd{};
+        bad_cmd.mode = 1U;
+        bad_cmd.yaw = std::numeric_limits<float>::quiet_NaN();
+        peer_write_cmd(bad_cmd);
+        const uint64_t t2 = t0 + 2'000'000ULL;
+        push_motors(t2);
+        push_imu(t2, 10.0F, 5.0F, 0.0F, 0.0F);
+        set_remote(true, true, true, true);
+        rt.StepOnce(t2);
+        assert(!rt.state().vision_command_fresh && !rt.state().vision_aim_active);
+
+        // Step C: Valid mode=1 command engages UpdateTarget; repeated ticks with same seq do NOT double-accumulate delta.
+        gimbal::vision_shm_wire::VisionCommand aim_cmd{};
+        aim_cmd.mode = 1U;
+        aim_cmd.yaw = 0.20F;
+        aim_cmd.yaw_vel = 0.5F;
+        aim_cmd.pitch = 0.10F;
+        aim_cmd.pitch_vel = -0.2F;
+        peer_write_cmd(aim_cmd);
+
+        const uint64_t t3 = t0 + 3'000'000ULL;
+        push_motors(t3);
+        push_imu(t3, 10.0F, 5.0F, 0.0F, 0.0F);
+        set_remote(true, true, true, false);
+        rt.StepOnce(t3);
+        const auto st3 = rt.state();
+        constexpr double kDegToRad = 0.01745329251994329577;
+        const double exp_yaw = 10.0 * kDegToRad + 0.20;
+        const double exp_pitch = 5.0 * kDegToRad + 0.10;
+        assert(st3.vision_command_fresh && st3.vision_aim_active && !st3.vision_fire_allowed);
+        assert(std::abs(st3.yaw_target_rad - exp_yaw) < 1e-4);
+        assert(std::abs(st3.pitch_target_rad - exp_pitch) < 1e-4);
+        assert(st3.feeder_command == 0);
+
+        // Next tick with same seq and moved IMU must hold latched target (no double-add).
+        const uint64_t t4 = t0 + 4'000'000ULL;
+        push_motors(t4);
+        push_imu(t4, 15.0F, 7.0F, 0.0F, 0.0F);
+        set_remote(true, true, true, false);
+        rt.StepOnce(t4);
+        assert(std::abs(rt.state().yaw_target_rad - exp_yaw) < 1e-4);
+        assert(std::abs(rt.state().pitch_target_rad - exp_pitch) < 1e-4);
+
+        // Step D: mode=2 without auth_shoot blocks feeder; with auth_shoot + friction_wheel triggers feeder.
+        gimbal::vision_shm_wire::VisionCommand fire_cmd = aim_cmd;
+        fire_cmd.mode = 2U;
+        peer_write_cmd(fire_cmd);
+
+        const uint64_t t5 = t0 + 5'000'000ULL;
+        push_motors(t5);
+        push_imu(t5, 15.0F, 7.0F, 0.0F, 0.0F);
+        set_remote(true, true, true, false);
+        rt.StepOnce(t5);
+        assert(rt.state().vision_aim_active && !rt.state().vision_fire_allowed);
+        assert(rt.state().feeder_command == 0);
+
+        const uint64_t t6 = t0 + 6'000'000ULL;
+        push_motors(t6);
+        push_imu(t6, 15.0F, 7.0F, 0.0F, 0.0F);
+        set_remote(true, true, true, true);
+        rt.StepOnce(t6);
+        assert(rt.state().vision_aim_active && rt.state().vision_fire_allowed);
+        assert(rt.state().feeder_command > 0);
+
+        // Step E: Soft recovery overrides auto_aim & blocks firing immediately.
+        recovery_dir.mode = gimbal::GimbalRecoveryAlignMode::kSoftAlignLow;
+        const uint64_t t7 = t0 + 7'000'000ULL;
+        push_motors(t7);
+        push_imu(t7, 15.0F, 7.0F, 0.0F, 0.0F);
+        set_remote(true, true, true, true);
+        rt.StepOnce(t7);
+        assert(!rt.state().vision_aim_active && !rt.state().vision_fire_allowed);
+        assert(rt.state().feeder_command == 0);
+        recovery_dir.mode = gimbal::GimbalRecoveryAlignMode::kNormal;
+
+        // Step F: Vision command timeout (> 50 ms without new seq) safely exits auto_aim;
+        // because vision is now offline, auth_shoot + friction_wheel triggers direct fire fallback.
+        const uint64_t t8 = t5 + 60'000'000ULL;
+        push_motors(t8);
+        push_imu(t8, 15.0F, 7.0F, 0.0F, 0.0F);
+        set_remote(true, true, true, true);
+        rt.StepOnce(t8);
+        assert(!rt.state().vision_command_fresh && !rt.state().vision_aim_active);
+        assert(rt.state().vision_fire_allowed && rt.state().feeder_command > 0);
+
+        // Step G: With vision offline and auth_shoot=false, feeder immediately stops.
+        const uint64_t t9 = t8 + 1'000'000ULL;
+        push_motors(t9);
+        push_imu(t9, 15.0F, 7.0F, 0.0F, 0.0F);
+        set_remote(true, true, true, false);
+        rt.StepOnce(t9);
+        assert(!rt.state().vision_fire_allowed && rt.state().feeder_command == 0);
+
+        // Step H: Vision online again with mode=0 (no target) + auth_shoot=true -> obeys vision (no fire).
+        gimbal::vision_shm_wire::VisionCommand release_cmd{};
+        release_cmd.mode = 0U;
+        peer_write_cmd(release_cmd);
+        const uint64_t t10 = t9 + 1'000'000ULL;
+        push_motors(t10);
+        push_imu(t10, 15.0F, 7.0F, 0.0F, 0.0F);
+        set_remote(true, true, true, true);
+        rt.StepOnce(t10);
+        assert(rt.state().vision_command_fresh && !rt.state().vision_aim_active);
+        assert(!rt.state().vision_fire_allowed && rt.state().feeder_command == 0);
+
+        // Step I: Gimbal-only enable (robot_enable=false, gimbal_enable=true) works for auto-aim + fire.
+        peer_write_cmd(fire_cmd);
+        const uint64_t t11 = t10 + 1'000'000ULL;
+        push_motors(t11);
+        push_imu(t11, 15.0F, 7.0F, 0.0F, 0.0F);
+        current_remote = {};
+        current_remote.remote.source = dust_control::input::kRemoteInputWfly;
+        current_remote.remote.robot_enable = false;
+        current_remote.remote.gimbal_enable = true;
+        current_remote.remote.auto_aim = true;
+        current_remote.remote.friction_wheel = true;
+        current_remote.remote.auth_shoot = true;
+        current_remote.remote.sequence = ++remote_seq;
+        rt.StepOnce(t11);
+        assert(rt.state().vision_aim_active && rt.state().vision_fire_allowed &&
+               rt.state().feeder_command > 0);
+
+        munmap(mapped, sizeof(gimbal::vision_shm_wire::Region));
+        close(peer_fd);
+    }
+
+    // Owner destructor must unlink /dev/shm entry cleanly.
+    const int after_fd = shm_open(shm_name.c_str(), O_RDWR, 0600);
+    assert(after_fd < 0);
+}
+
 int main() {
     TestGimbalInterfaces();
     TestRemoteFrictionFeederControl();
     TestFeederAntiJam();
     TestHi91SerialFrameParser();
     TestGimbalLqiController();
+    TestVisionShmPortAndGimbalAutoAim();
     TestUiVt03Interfaces();
 }

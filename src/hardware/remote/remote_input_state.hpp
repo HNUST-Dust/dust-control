@@ -22,6 +22,7 @@ struct RemoteInputState {
     float plucker;
     bool run;
     bool robot_enable;
+    bool gimbal_enable;
     bool fast_spin;
     bool follow_gimbal;
     bool climb_stairs;

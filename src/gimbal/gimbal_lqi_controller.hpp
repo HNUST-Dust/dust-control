@@ -111,7 +111,7 @@ struct GimbalLqiConfig {
     double pitch_min_rad = -0.36;
     double pitch_max_rad = 0.50;
 
-    // 遥控器速率映射（(ch4=0, ch5=1) 下 msg[0]=yaw, msg[1]=pitch；右推摇杆顺时针为 -yaw）。
+    // 遥控器速率映射（右推摇杆顺时针为 -yaw，详见 docs/REMOTE_KEYMAP.md）。
     double rc_deadband = 0.06;
     double rc_yaw_rate_rad_s = 1.8;
     double rc_pitch_rate_rad_s = 1.2;
@@ -169,7 +169,8 @@ class GimbalLqiController {
                                      const GimbalMotorState& yaw_motor,
                                      double dt_s) {
         GimbalLqiOutput out{};
-        if (!remote_fresh || !remote.robot_enable || !imu_fresh || !imu.valid ||
+        const bool gimbal_enabled = remote.robot_enable || remote.gimbal_enable;
+        if (!remote_fresh || !gimbal_enabled || !imu_fresh || !imu.valid ||
             !(dt_s > 0.0 && std::isfinite(dt_s))) {
             Reset();
             return out;

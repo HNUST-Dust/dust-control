@@ -1,5 +1,5 @@
-add_library(dust_gimbal gimbal_runtime.cpp)
+add_library(dust_gimbal gimbal_runtime.cpp vision_shm_port.cpp)
 target_link_libraries(dust_gimbal PUBLIC dust_headers dust_motors dust_imu dust_remote Threads::Threads)
-target_link_libraries(dust_gimbal PRIVATE dust_realtime)
+target_link_libraries(dust_gimbal PRIVATE dust_realtime rt)
 target_compile_options(dust_gimbal PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_library(dust_control::gimbal ALIAS dust_gimbal)

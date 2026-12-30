@@ -21,9 +21,12 @@ struct GimbalRuntimeOptions {
     bool enable_remote_gimbal_lqi = true;
     const std::atomic<bool>* startup_ready = nullptr;
     uint64_t command_timeout_ns = 20'000'000ULL;
+    uint64_t vision_command_timeout_ns = 100'000'000ULL;
     uint64_t feedback_freshness_us = 10'000ULL;
     uint64_t imu_freshness_us = 50'000ULL;
     uint64_t remote_freshness_us = 1'000'000ULL;
+    float vision_default_bullet_speed_mps = 0.0F;
+    uint8_t vision_enemy_color = 0U;
     protocols::DmMitRange pitch_range = kDefaultDm4310MitRange;
     protocols::DmMitRange yaw_range = kDefaultDm4310MitRange;
     FrictionFeederConfig friction_feeder{};
@@ -71,6 +74,12 @@ class GimbalRuntime {
     uint64_t last_step_ns_ = 0;
     uint32_t last_remote_sequence_ = 0;
     uint64_t last_remote_update_us_ = 0;
+    uint32_t last_vision_sequence_ = 0U;
+    uint64_t last_vision_update_ns_ = 0U;
+    VisionAimCommand latest_vision_command_{};
+    bool vision_target_initialized_ = false;
+    double vision_target_yaw_rad_ = 0.0;
+    double vision_target_pitch_rad_ = 0.0;
     std::mutex mutex_;
     std::condition_variable changed_;
     std::thread worker_;

@@ -14,7 +14,7 @@ namespace {
 std::array<uint8_t, 25> RemoteFrame() {
     std::array<uint8_t, 25> frame{};
     frame[0] = 15;
-    frame[7] = 0x40;  // 通道 4 为中位，通道 5 为低位：允许遥控。
+    frame[9] = 0x02;  // 通道 5 为中位(2档)，通道 4 为低位(1档)：整机使能。
     return frame;
 }
 }  // namespace

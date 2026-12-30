@@ -372,8 +372,8 @@ void OperatorReenable() {
         while (std::chrono::steady_clock::now() < until) {
             std::array<uint16_t, 16> channels;
             channels.fill(1024);
-            channels[4] = enabled ? 1024 : 352;
-            channels[5] = 352;
+            channels[4] = 352;
+            channels[5] = enabled ? 1024 : 352;
             std::array<uint8_t, 25> bytes{};
             bytes[0] = 0x0f;
             for (size_t ch = 0; ch < channels.size(); ++ch) {

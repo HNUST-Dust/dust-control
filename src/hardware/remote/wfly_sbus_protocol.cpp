@@ -173,43 +173,91 @@ void WflySbusDecoder::DecodeFrame(uint64_t receive_us) {
                : value > kSwitchMidHighThreshold ? 2
                                                  : 1;
     };
+    // 三段拨杆物理档位 1/2/3 对应 position() 返回值 0/1/2；
+    // 美国手摇杆通道：左左右=msg[3]、左上下=msg[2]、右左右=msg[0]、右上下=msg[1]。
+    // 完整键位表见 docs/REMOTE_KEYMAP.md。
     const auto ch4 = position(decoded.msg[4]);
     const auto ch5 = position(decoded.msg[5]);
-    latest_.disable_pose = !decoded.failsafe && ch4 == 0 && ch5 == 0;
+    const float left_x = normalized(decoded.msg[3]);
+    const float left_y = normalized(decoded.msg[2]);
+    const float right_x = normalized(decoded.msg[0]);
+    const float right_y = normalized(decoded.msg[1]);
+    auto stick_on = [](float value) {
+        return std::abs(value) >= kStickTriggerThreshold;
+    };
+
+    latest_.disable_pose = !decoded.failsafe && ch5 == 0 && ch4 == 0;
     if (!decoded.failsafe) {
-        remote.robot_enable = (ch4 != 0 || ch5 != 0);
-        remote.run = remote.robot_enable;
-        if (remote.robot_enable) {
-            if (ch4 == 1 && ch5 == 1) {
-                // (ch4==1, ch5==1) 专用作摩擦轮与拨盘控制档位：屏蔽底盘摇杆。
-                const float ch3 = normalized(decoded.msg[3]);
-                const float ch0 = normalized(decoded.msg[0]);
-                remote.friction_wheel = std::abs(ch3) >= kStickTriggerThreshold;
+        if (ch5 == 0) {
+            // ch5=1：底盘统一失能（robot_enable=false）。
+            if (ch4 == 1) {
+                // (ch5=1, ch4=2): 底盘失能，左摇杆控云台 yaw/pitch，右摇杆控摩擦轮与双向拨弹盘。
+                remote.gimbal_enable = true;
+                remote.yaw_angle = left_x;
+                remote.pitch_angle = left_y;
+                remote.friction_wheel = stick_on(right_x);
                 remote.friction_speed = remote.friction_wheel ? 1.0F : 0.0F;
-                if (ch0 >= kStickTriggerThreshold) {
+                if (right_y >= kStickTriggerThreshold) {
                     remote.plucker = 1.0F;
-                } else if (ch0 <= -kStickTriggerThreshold) {
+                } else if (right_y <= -kStickTriggerThreshold) {
                     remote.plucker = -1.0F;
                 }
-            } else {
-                remote.chassis_x = normalized(decoded.msg[2]);
-                remote.chassis_rotate = normalized(decoded.msg[3]);
+            } else if (ch4 == 2) {
+                // (ch5=1, ch4=3): 底盘失能，云台自瞄，右摇杆控摩擦轮与允许发弹。
+                remote.gimbal_enable = true;
+                remote.auto_aim = true;
+                remote.friction_wheel = stick_on(right_x);
+                remote.friction_speed = remote.friction_wheel ? 1.0F : 0.0F;
+                remote.auth_shoot = stick_on(right_y);
+            }
+        } else {
+            // ch5=2/3：整机使能（底盘 + 云台）。
+            remote.robot_enable = true;
+            remote.run = true;
+            remote.gimbal_enable = true;
+            remote.chassis_x = left_y;
+            if (ch5 == 1) {
+                remote.yaw_angle = left_x;
                 if (ch4 == 0) {
-                    // (ch4==0, ch5==1/2): 云台+底盘同控，底盘 Yaw 自动跟随云台朝向（屏蔽 ch3 独立转向）。
-                    remote.yaw_angle = normalized(decoded.msg[0]);
-                    remote.pitch_angle = normalized(decoded.msg[1]);
-                    remote.chassis_rotate = 0.0F;
+                    // (ch5=2, ch4=1): 机动 + 小陀螺开关 + pitch。
+                    remote.fast_spin = stick_on(right_x);
+                    remote.follow_gimbal = !remote.fast_spin;
+                    remote.pitch_angle = right_y;
+                } else if (ch4 == 1) {
+                    // (ch5=2, ch4=2): 机动 + 腿长 + pitch。
                     remote.follow_gimbal = true;
+                    remote.leg_length_delta = right_x;
+                    remote.leg_length = right_x;
+                    remote.pitch_angle = right_y;
+                } else {
+                    // (ch5=2, ch4=3): 机动 + 腿长 + 允许上台阶。
+                    remote.follow_gimbal = true;
+                    remote.leg_length_delta = right_x;
+                    remote.leg_length = right_x;
+                    remote.climb_stairs = stick_on(right_y);
                 }
-                if (ch4 == 1) {
-                    remote.leg_length_delta = normalized(decoded.msg[1]);
-                    remote.leg_length = remote.leg_length_delta;
+            } else {
+                if (ch4 == 0) {
+                    // (ch5=3, ch4=1): 机动 + 小陀螺开关 + 超级电容开关（预留接口）。
+                    remote.yaw_angle = left_x;
+                    remote.fast_spin = stick_on(right_x);
+                    remote.follow_gimbal = !remote.fast_spin;
+                    remote.supercap = stick_on(right_y);
+                } else if (ch4 == 1) {
+                    // (ch5=3, ch4=2): 底盘独立自旋 + 云台默认自瞄（无视觉/无目标时世界系自稳）+ 摩擦轮 + 允许发弹。
+                    remote.chassis_rotate = left_x;
+                    remote.follow_gimbal = false;
+                    remote.auto_aim = true;
+                    remote.friction_wheel = stick_on(right_x);
+                    remote.friction_speed = remote.friction_wheel ? 1.0F : 0.0F;
+                    remote.auth_shoot = stick_on(right_y);
+                } else {
+                    // (ch5=3, ch4=3): 机动 + 跳跃开关 + pitch。
+                    remote.yaw_angle = left_x;
+                    remote.follow_gimbal = true;
+                    remote.jump = stick_on(right_x);
+                    remote.pitch_angle = right_y;
                 }
-                if (ch4 == 2) {
-                    remote.chassis_x = remote.chassis_rotate = 0;
-                    remote.climb_stairs = true;
-                }
-                remote.jump = ch5 == 2;
             }
         }
     }
